@@ -28,13 +28,13 @@ class LocalFastEmbedProvider(EmbeddingProvider):
         if self._model_name not in _cached_models:
             cache_dir = None
             if os.environ.get("VERCEL"):
-                os.environ["HF_HOME"] = "/tmp/hf_cache"
-                os.environ["HUGGINGFACE_HUB_CACHE"] = "/tmp/hf_cache/hub"
-                os.environ["XDG_CACHE_HOME"] = "/tmp/cache"
+                os.environ["HF_HUB_DISABLE_XET"] = "1"
+                os.environ["HF_HOME"] = "/tmp/fastembed_cache"
+                os.environ["HUGGINGFACE_HUB_CACHE"] = "/tmp/fastembed_cache"
+                os.environ["XDG_CACHE_HOME"] = "/tmp/fastembed_cache"
                 os.environ["FASTEMBED_CACHE_PATH"] = "/tmp/fastembed_cache"
                 cache_dir = "/tmp/fastembed_cache"
                 os.makedirs(cache_dir, exist_ok=True)
-                os.makedirs("/tmp/hf_cache/hub", exist_ok=True)
 
             from fastembed import TextEmbedding
 

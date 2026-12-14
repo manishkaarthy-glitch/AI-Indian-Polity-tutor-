@@ -7,7 +7,7 @@ python-multipart>=0.0.17
 sqlalchemy>=2.0.36
 psycopg[binary]>=3.2.3
 pgvector>=0.3.6
-pymupdf>=1.25.0
+pymupdf==1.25.5
 pyjwt>=2.10.0
 bcrypt>=4.2.0
 httpx>=0.28.0
