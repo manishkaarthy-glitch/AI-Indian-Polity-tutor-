@@ -1,6 +1,8 @@
 from collections.abc import Generator
+import os
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -21,9 +23,14 @@ def get_engine():
 
         if settings.database_url.startswith("sqlite"):
             connect_args = {"check_same_thread": False}
+        elif os.environ.get("VERCEL") or ":6543/" in settings.database_url:
+            # Serverless + Supabase Transaction Pooler best practice:
+            # no client-side connection hoarding & disable prepared statements for PgBouncer/Supavisor
+            connect_args = {"prepare_threshold": None}
+            engine_kwargs["poolclass"] = NullPool
         else:
-            engine_kwargs["pool_size"] = 5
-            engine_kwargs["max_overflow"] = 10
+            engine_kwargs["pool_size"] = 3
+            engine_kwargs["max_overflow"] = 5
 
         _engine = create_engine(settings.database_url, connect_args=connect_args, **engine_kwargs)
 
