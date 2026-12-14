@@ -5,6 +5,7 @@ frontend/dist
 backend/storage
 backend/.env
 .env
+.env.local
 .pytest_cache
 .uv-cache
 backend/tests

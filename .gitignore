@@ -32,3 +32,6 @@ backend/storage/*
 Thumbs.db
 prompt1.md.txt
 prompt2.md.txt
+
+.vercel
+.env*
