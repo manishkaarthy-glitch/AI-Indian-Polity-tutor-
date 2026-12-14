@@ -25,11 +25,16 @@ async def lifespan(_app: FastAPI):
     logger.info("Shutting down %s", settings.app_name)
 
 
+is_prod = settings.environment.lower() == "production"
+
 app = FastAPI(
     title=settings.app_name,
     version="1.0.0",
     description="RAG-based TNPSC Indian Polity AI Tutor with Separate Textbook & PYQ Knowledge Bases",
     lifespan=lifespan,
+    docs_url=None if is_prod else "/docs",
+    redoc_url=None if is_prod else "/redoc",
+    openapi_url=None if is_prod else "/openapi.json",
 )
 
 app.state.limiter = limiter

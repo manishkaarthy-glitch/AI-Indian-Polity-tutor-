@@ -96,17 +96,50 @@ def _keyword_overlap_score(query_keywords: list[str], target_text: str) -> float
     return hits / len(query_keywords)
 
 
+POLITY_ACRONYMS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bDPSPs?\b", re.IGNORECASE), "Directive Principles of State Policy (DPSP)"),
+    (re.compile(r"\bFRs?\b"), "Fundamental Rights"),
+    (re.compile(r"\bFDs?\b"), "Fundamental Duties"),
+    (re.compile(r"\bPIL\b"), "Public Interest Litigation (PIL)"),
+    (re.compile(r"\bRTI\b"), "Right to Information (RTI)"),
+    (re.compile(r"\bCAG\b"), "Comptroller and Auditor General (CAG)"),
+    (re.compile(r"\bECI\b"), "Election Commission of India"),
+    (re.compile(r"\bNHRC\b"), "National Human Rights Commission (NHRC)"),
+]
+
+
+def expand_polity_acronyms(query: str) -> str:
+    expanded = query
+    for pattern, replacement in POLITY_ACRONYMS:
+        expanded = pattern.sub(replacement, expanded)
+    return expanded
+
+
+def _extract_comparison_sides(query: str) -> Optional[tuple[str, str]]:
+    match = re.search(
+        r"(?i)(?:difference(?:s)?\s+between|compare|distinguish\s+between)\s+(.+?)\s+(?:and|vs\.?|versus)\s+(.+?)(?:[?.!]|$)",
+        query,
+    )
+    if match:
+        left = match.group(1).strip()
+        right = match.group(2).strip()
+        if len(left) >= 2 and len(right) >= 2:
+            return left, right
+    return None
+
+
 def build_contextual_search_query(user_query: str, history: list[ChatMessage]) -> str:
     """
     Preserve conversational context during follow-ups (e.g., 'What are its exceptions?')
-    by anchoring short or pronoun-heavy follow-ups to the previous user question.
+    by anchoring short or pronoun-heavy follow-ups to the previous user question,
+    and expand common Indian Polity acronyms (DPSP, PIL, CAG, etc.).
     """
-    stripped = user_query.strip()
+    stripped = expand_polity_acronyms(user_query.strip())
     pronoun_followup = bool(
         re.search(r"\b(it|its|they|them|their|this|that|these|those|above|same)\b", stripped.lower())
     )
     if history and (len(stripped.split()) <= 7 or pronoun_followup):
-        recent_user_msgs = [m.content for m in history if m.role == "user"][-2:]
+        recent_user_msgs = [expand_polity_acronyms(m.content) for m in history if m.role == "user"][-2:]
         if recent_user_msgs:
             return f"{' | '.join(recent_user_msgs)} | Follow-up: {stripped}"
     return stripped
@@ -461,6 +494,27 @@ def run_rag_query(
         query_vector=query_vector,
         subject_filter=subject_filter,
     )
+
+    # For comparison questions ("Difference between X and Y"), ensure both sides are retrieved
+    comp_sides = _extract_comparison_sides(search_query)
+    if comp_sides:
+        left_q, right_q = comp_sides
+        seen_ids = {c.chunk_id for c in textbook_chunks}
+        merged = list(textbook_chunks[:4])
+        for side_q in (left_q, right_q):
+            side_vec = embedding_provider.embed_query(side_q)
+            side_chunks = retrieve_textbook_chunks(
+                db,
+                query_text=side_q,
+                query_vector=side_vec,
+                subject_filter=subject_filter,
+                top_k=3,
+            )
+            for sc in side_chunks:
+                if sc.chunk_id not in seen_ids:
+                    seen_ids.add(sc.chunk_id)
+                    merged.append(sc)
+        textbook_chunks = merged[:8]
 
     related_pyqs: list[PYQSummaryOut] = []
     external_pyq_topics: list[ExternalPYQTopicOut] = []
