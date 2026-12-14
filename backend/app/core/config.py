@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_chat_model: str = "gemini-3.5-flash-lite"
     gemini_embedding_model: str = "gemini-embedding-001"
-    local_embedding_model: str = "BAAI/bge-base-en-v1.5"
+    local_embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dimensions: int = 768
 
     # Optional OpenAI fallback

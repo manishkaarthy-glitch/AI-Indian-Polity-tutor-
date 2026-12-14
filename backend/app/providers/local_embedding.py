@@ -1,5 +1,4 @@
 import os
-from typing import Optional
 
 from app.core.logging import get_logger
 from app.providers.base import EmbeddingProvider
@@ -11,18 +10,27 @@ _cached_models: dict[str, object] = {}
 
 class LocalFastEmbedProvider(EmbeddingProvider):
     """
-    Zero-cost, zero-rate-limit local ONNX embedding provider using FastEmbed.
-    Default model `BAAI/bge-base-en-v1.5` outputs 768-dim vectors matching pgvector(768)
-    and excels on dense legal/constitutional textbook retrieval like M. Laxmikanth.
+    Zero-cost, zero-rate-limit compact ONNX embedding provider using FastEmbed.
+    Default model `BAAI/bge-small-en-v1.5` (~67 MB) fits cleanly inside serverless
+    `/tmp` budgets and is zero-padded to match `dimensions` (768) while preserving
+    exact cosine similarity.
     """
 
-    def __init__(self, model_name: str = "BAAI/bge-base-en-v1.5", dimensions: int = 768):
+    def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5", dimensions: int = 768):
         self._model_name = model_name
         self._dimensions = dimensions
 
     @property
     def dimensions(self) -> int:
         return self._dimensions
+
+    def _fit_dims(self, vec) -> list[float]:
+        values = [float(x) for x in vec]
+        if len(values) < self._dimensions:
+            values.extend([0.0] * (self._dimensions - len(values)))
+        elif len(values) > self._dimensions:
+            values = values[: self._dimensions]
+        return values
 
     def _get_model(self):
         if self._model_name not in _cached_models:
@@ -50,7 +58,7 @@ class LocalFastEmbedProvider(EmbeddingProvider):
         safe_texts = [t[:6000] if t else " " for t in texts]
         vectors: list[list[float]] = []
         for idx, vec in enumerate(model.embed(safe_texts, batch_size=32)):
-            vectors.append([float(x) for x in vec])
+            vectors.append(self._fit_dims(vec))
             if (idx + 1) % 500 == 0 or (idx + 1) == len(safe_texts):
                 logger.info("Embedded %d/%d chunks locally", idx + 1, len(safe_texts))
         return vectors
@@ -59,4 +67,4 @@ class LocalFastEmbedProvider(EmbeddingProvider):
         model = self._get_model()
         prefixed = f"Represent this sentence for searching relevant passages: {query[:2000]}"
         vec = next(model.embed([prefixed]))
-        return [float(x) for x in vec]
+        return self._fit_dims(vec)
