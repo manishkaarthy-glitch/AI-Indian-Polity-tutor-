@@ -1,0 +1,64 @@
+{
+  "dataset_name": "TNPSC Indian Polity RAG & PYQ Evaluation Set",
+  "version": "1.0",
+  "textbook_eval_cases": [
+    {
+      "id": "polity_01",
+      "question": "Explain Fundamental Rights under the Indian Constitution.",
+      "expected_chapter": "Chapter 7: Fundamental Rights",
+      "expected_keywords": ["Part III", "Articles 12 to 35", "Article 32", "justiciable"],
+      "should_ground": true
+    },
+    {
+      "id": "polity_02",
+      "question": "What are the legislative and pardoning powers of the President?",
+      "expected_chapter": "Chapter 17: President",
+      "expected_keywords": ["Article 123", "ordinance", "Article 72", "pardoning"],
+      "should_ground": true
+    },
+    {
+      "id": "polity_03",
+      "question": "Compare Fundamental Rights and Directive Principles of State Policy.",
+      "expected_chapter": "Chapter 8: Directive Principles of State Policy",
+      "expected_keywords": ["Part IV", "non-justiciable", "Part III", "welfare state"],
+      "should_ground": true,
+      "expect_comparison_table": true
+    },
+    {
+      "id": "polity_04",
+      "question": "Explain the Basic Structure Doctrine.",
+      "expected_chapter": "Chapter 11: Basic Structure of the Constitution",
+      "expected_keywords": ["Kesavananda Bharati", "1973", "Article 368"],
+      "should_ground": true
+    },
+    {
+      "id": "polity_out_of_scope_05",
+      "question": "Explain quantum chromodynamics and dark matter halos in distant galaxies.",
+      "expected_chapter": null,
+      "expected_keywords": [],
+      "should_ground": false
+    }
+  ],
+  "pyq_eval_cases": [
+    {
+      "id": "pyq_01",
+      "query": "Fundamental Rights Article 32 writs",
+      "expected_exam_year": 2022,
+      "expected_topic": "Fundamental Rights",
+      "expected_answer": "C"
+    },
+    {
+      "id": "pyq_02",
+      "query": "President ordinance power Article 123",
+      "expected_exam_year": 2022,
+      "expected_topic": "President",
+      "expected_answer": "B"
+    },
+    {
+      "id": "pyq_03_non_polity",
+      "query": "Photosynthesis chlorophyll biology",
+      "expected_subject": "General Science",
+      "must_not_be_subject": "Indian Polity"
+    }
+  ]
+}

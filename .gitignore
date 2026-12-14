@@ -1,0 +1,34 @@
+# Dependencies & environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.tsbuildinfo
+node_modules/
+dist/
+build/
+
+# Secrets & local config
+.env
+backend/.env
+frontend/.env
+frontend/.env.local
+
+# Uploaded PDF storage & local test databases
+backend/storage/*
+!backend/storage/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & caches
+*.log
+.pytest_cache/
+.ruff_cache/
+.uv-cache/
+.vercel/
+.DS_Store
+Thumbs.db
+prompt1.md.txt
+prompt2.md.txt

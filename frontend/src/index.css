@@ -1,0 +1,106 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-[#070A19] text-slate-100 font-sans overflow-x-hidden antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Cosmic subtle radial ambiance */
+.cosmic-bg {
+  background:
+    radial-gradient(circle at 18% 12%, rgba(79, 70, 229, 0.18), transparent 36%),
+    radial-gradient(circle at 82% 18%, rgba(245, 158, 11, 0.11), transparent 32%),
+    radial-gradient(circle at 60% 88%, rgba(124, 58, 237, 0.14), transparent 38%),
+    #070a19;
+}
+
+.glass-card {
+  @apply rounded-2xl border border-white/10 bg-[#101631]/80 backdrop-blur-md shadow-xl;
+}
+
+/* Dark sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply rounded-full bg-indigo-400/25 hover:bg-indigo-400/45;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-transparent;
+}
+
+/* Dark-themed Markdown Styling for Grounded Tutor Answers */
+.markdown-body {
+  @apply break-words text-slate-200;
+}
+
+.markdown-body p {
+  @apply mb-3 leading-relaxed text-slate-200;
+}
+
+.markdown-body p:last-child {
+  @apply mb-0;
+}
+
+.markdown-body strong {
+  @apply font-semibold text-amber-300;
+}
+
+.markdown-body ul {
+  @apply list-disc pl-5 mb-3 space-y-1.5 text-slate-200;
+}
+
+.markdown-body ol {
+  @apply list-decimal pl-5 mb-3 space-y-1.5 text-slate-200;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3 {
+  @apply font-semibold text-white mt-4 mb-2;
+}
+
+/* Mobile-safe horizontally scrollable comparison tables */
+.markdown-body .table-scroll {
+  @apply my-4 w-full overflow-x-auto rounded-xl border border-indigo-400/25 bg-[#0A0F26];
+  -webkit-overflow-scrolling: touch;
+}
+
+.markdown-body table {
+  @apply w-full min-w-[460px] border-collapse text-xs sm:text-sm;
+}
+
+.markdown-body thead {
+  @apply bg-indigo-500/20 text-amber-300;
+}
+
+.markdown-body th,
+.markdown-body td {
+  @apply border border-white/10 px-3 py-2 text-left align-top text-slate-200;
+}
+
+.markdown-body tr:nth-child(even) td {
+  @apply bg-white/[0.03];
+}
+
+.markdown-body blockquote {
+  @apply border-l-4 border-amber-400 bg-amber-400/10 pl-3 py-1.5 my-3 text-amber-100 italic rounded-r-lg;
+}
+
+.markdown-body code {
+  @apply bg-indigo-500/20 text-amber-300 px-1.5 py-0.5 rounded text-xs font-mono break-all;
+}
