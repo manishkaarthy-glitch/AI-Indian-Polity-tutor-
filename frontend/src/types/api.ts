@@ -236,3 +236,51 @@ export interface SubmitAnswerResponse {
   correct_count: number;
   score_percentage: number;
 }
+
+export interface KeywordHit {
+  chunk_id: string;
+  document_id: string;
+  version_id: string;
+  book_name: string;
+  edition: string;
+  subject: string;
+  chapter_name?: string | null;
+  page_start: number;
+  page_end: number;
+  snippet: string;
+  content: string;
+  match_score: number;
+  matched_terms: string[];
+}
+
+export interface KeywordSearchResponse {
+  query: string;
+  total_hits: number;
+  results: KeywordHit[];
+}
+
+export interface PageContent {
+  book_name: string;
+  edition: string;
+  subject: string;
+  page_number: number;
+  chapter_name?: string | null;
+  has_content: boolean;
+  content: string;
+  chunks_count: number;
+  notice?: string | null;
+  min_page: number;
+  max_page: number;
+  prev_page?: number | null;
+  next_page?: number | null;
+}
+
+export interface ChapterSummary {
+  chapter_name: string;
+  book_name: string;
+  edition: string;
+  subject: string;
+  page_start: number;
+  page_end: number;
+  chunk_count: number;
+}

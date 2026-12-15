@@ -447,3 +447,88 @@ def test_evaluation_dataset_passes_retrieval_and_grounding_checks(test_env):
                 assert "| Feature |" in msg["content"]
         else:
             assert msg["content"] == INSUFFICIENT_INFO_MESSAGE
+
+
+def test_keyword_search_exact_page_lookup_and_page_explanation(test_env):
+    client = test_env["client"]
+    llm = test_env["llm"]
+    admin_token = _login(client, "admin@tnpscpolity.com", "AdminPass!123")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+
+    book_bytes = make_pdf_bytes(SAMPLE_LAXMIKANTH_V1_PAGES)
+    upload = client.post(
+        "/api/admin/documents/upload",
+        headers=headers,
+        data={
+            "title": "Indian Polity",
+            "author": "M. Laxmikanth",
+            "subject": "Indian Polity",
+            "version_label": "8th Edition",
+        },
+        files={"file": ("laxmikanth_8th.pdf", book_bytes, "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+
+    # 1. Dedicated Keyword Search API
+    kw_resp = client.get("/api/search/keywords", params={"q": "Kesavananda Bharati"})
+    assert kw_resp.status_code == 200, kw_resp.text
+    kw_data = kw_resp.json()
+    assert kw_data["total_hits"] >= 1
+    assert kw_data["results"][0]["page_start"] == 3
+    assert "Basic Structure" in (kw_data["results"][0]["chapter_name"] or "")
+
+    # 2. Exact Page Reader API (existing page & out-of-range page)
+    p2_resp = client.get("/api/search/page/2")
+    assert p2_resp.status_code == 200, p2_resp.text
+    p2_data = p2_resp.json()
+    assert p2_data["has_content"] is True
+    assert p2_data["page_number"] == 2
+    assert "Irish Constitution" in p2_data["content"]
+    assert p2_data["prev_page"] == 1
+    assert p2_data["next_page"] == 3
+
+    p999_resp = client.get("/api/search/page/999")
+    assert p999_resp.status_code == 200
+    p999_data = p999_resp.json()
+    assert p999_data["has_content"] is False
+    assert p999_data["notice"] is not None
+
+    # 3. Chapters Index API
+    ch_resp = client.get("/api/search/chapters")
+    assert ch_resp.status_code == 200
+    chapters = ch_resp.json()
+    assert len(chapters) == 4
+    assert chapters[0]["page_start"] == 1
+
+    # 4. Chatbot Exact Page Complete Explanation ("Explain me the 2nd page in the Laxmikanth book")
+    ask_page2 = client.post(
+        "/api/chat/ask",
+        json={
+            "client_id": "page-student-1",
+            "message": "Explain me the 2nd page in the Laxmikanth book completely",
+        },
+    )
+    assert ask_page2.status_code == 200, ask_page2.text
+    msg2 = ask_page2.json()["assistant_message"]
+    assert msg2["is_grounded"] is True
+    assert len(msg2["source_references"]) >= 1
+    assert msg2["source_references"][0]["page_number"] == 2
+    assert "Directive Principles" in (msg2["source_references"][0]["chapter_name"] or "")
+    # Verify complete-page mode was injected into system prompt & page 2 content reached LLM
+    assert "COMPLETE PAGE EXPLANATION MODE (Page 2)" in llm.last_system_prompt
+    assert "Irish Constitution" in llm.last_messages[-1]["content"]
+
+    # 5. Chatbot Missing Page -> Honest grounded notice, zero hallucination
+    ask_missing = client.post(
+        "/api/chat/ask",
+        json={
+            "client_id": "page-student-1",
+            "message": "Explain me the 999th page in the Laxmikanth book",
+        },
+    )
+    assert ask_missing.status_code == 200
+    msg_missing = ask_missing.json()["assistant_message"]
+    assert msg_missing["is_grounded"] is False
+    assert msg_missing["source_references"] == []
+    assert "Page 999" in msg_missing["content"]
+    assert "Available Indexed Pages" in msg_missing["content"]

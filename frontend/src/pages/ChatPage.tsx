@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -24,7 +24,7 @@ import type { ChatMessage, ChatSession } from "../types/api";
 
 const SUGGESTED_QUESTIONS = [
   "Explain Fundamental Rights.",
-  "What are the powers of the President?",
+  "Explain page 127 of Laxmikanth Indian Polity completely.",
   "Difference between Fundamental Rights and DPSPs.",
   "Explain the basic structure doctrine.",
 ];
@@ -403,7 +403,7 @@ export const ChatPage: React.FC = () => {
                       sendMessage();
                     }
                   }}
-                  placeholder="Ask a question about Indian Polity, Fundamental Rights, Parliament..."
+                  placeholder="Ask anything or request a specific page (e.g., 'Explain the 127th page in Laxmikanth')..."
                   className="max-h-36 flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-white placeholder:text-slate-400 focus:outline-none"
                   disabled={sending}
                 />
@@ -420,6 +420,18 @@ export const ChatPage: React.FC = () => {
                   )}
                 </button>
               </form>
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
+                <span>
+                  Tip: Ask <span className="text-amber-300">&ldquo;Explain page 127&rdquo;</span> or{" "}
+                  <span className="text-amber-300">&ldquo;Explain 25th page in Laxmikanth&rdquo;</span> for a full page walkthrough.
+                </span>
+                <Link
+                  to="/search"
+                  className="font-semibold text-indigo-300 transition hover:text-amber-300"
+                >
+                  Open Keyword &amp; Page Search →
+                </Link>
+              </div>
             </div>
           </footer>
         </div>

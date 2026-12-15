@@ -1,9 +1,12 @@
 import type {
   AdminStats,
+  ChapterSummary,
   ChatAskResponse,
   ChatMessage,
   ChatSession,
   DocumentItem,
+  KeywordSearchResponse,
+  PageContent,
   PracticeFilterOptions,
   PYQQuestionDetail,
   QuestionPaper,
@@ -121,6 +124,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // Keyword, Exact Page & Chapter Search
+  searchKeywords: (params: {
+    q: string;
+    subject?: string | null;
+    page_from?: number | null;
+    page_to?: number | null;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set("q", params.q);
+    if (params.subject) qs.set("subject", params.subject);
+    if (params.page_from) qs.set("page_from", String(params.page_from));
+    if (params.page_to) qs.set("page_to", String(params.page_to));
+    if (params.limit) qs.set("limit", String(params.limit));
+    return apiRequest<KeywordSearchResponse>(`/search/keywords?${qs.toString()}`);
+  },
+  getBookPage: (pageNumber: number, subject?: string | null) => {
+    const suffix = subject ? `?subject=${encodeURIComponent(subject)}` : "";
+    return apiRequest<PageContent>(`/search/page/${pageNumber}${suffix}`);
+  },
+  listChapters: (subject?: string | null) => {
+    const suffix = subject ? `?subject=${encodeURIComponent(subject)}` : "";
+    return apiRequest<ChapterSummary[]>(`/search/chapters${suffix}`);
+  },
 
   // Student PYQ Practice Tests
   getPracticeFilters: () => apiRequest<PracticeFilterOptions>("/practice/filters"),

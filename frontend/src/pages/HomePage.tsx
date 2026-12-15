@@ -33,6 +33,7 @@ const POPULAR_TOPICS = [
 ];
 
 const QUICK_QUESTIONS = [
+  { label: "Explain Page 127", query: "Explain page 127 of Laxmikanth Indian Polity completely." },
   { label: "Fundamental Rights", query: "Explain Fundamental Rights with important TNPSC articles." },
   { label: "Articles", query: "List the most important Constitutional Articles for TNPSC Group 1." },
   { label: "Previous Year Questions", query: "Explain Preamble of the Indian Constitution and show related PYQs." },
@@ -141,6 +142,13 @@ export const HomePage: React.FC = () => {
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-gradient-to-r from-amber-400 via-yellow-400 to-orange-400 px-6 py-2.5 text-sm font-extrabold text-slate-950 shadow-lg shadow-amber-500/30 transition hover:scale-[1.02] hover:brightness-110"
                   >
                     Start Learning <ArrowRight className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/search")}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-amber-400/35 bg-amber-400/15 px-5 py-2.5 text-sm font-semibold text-amber-200 backdrop-blur-md transition hover:bg-amber-400/25"
+                  >
+                    Keyword &amp; Page Search
                   </button>
                   <button
                     type="button"

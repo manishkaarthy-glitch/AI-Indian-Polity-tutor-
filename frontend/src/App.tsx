@@ -11,6 +11,7 @@ import { HomePage } from "./pages/HomePage";
 import { MaterialsPage } from "./pages/MaterialsPage";
 import { PerformancePage } from "./pages/PerformancePage";
 import { PracticePage } from "./pages/PracticePage";
+import { SearchPage } from "./pages/SearchPage";
 
 const ProtectedAdminRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { loading, isAdmin } = useAuth();
@@ -35,6 +36,7 @@ export const App: React.FC = () => {
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/chat" element={<ChatPage />} />
+          <Route path="/search" element={<SearchPage />} />
           <Route path="/practice" element={<PracticePage />} />
           <Route path="/materials" element={<MaterialsPage />} />
           <Route path="/performance" element={<PerformancePage />} />

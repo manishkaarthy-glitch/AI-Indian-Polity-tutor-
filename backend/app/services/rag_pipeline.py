@@ -19,6 +19,14 @@ from app.db.models import (
 )
 from app.providers.factory import get_embedding_provider, get_llm_provider
 from app.schemas.chat import ExternalPYQTopicOut, PYQOptionOut, PYQSummaryOut, SourceReferenceOut
+from app.services.search_service import (
+    extract_chapter_request,
+    extract_page_request,
+    fetch_chapter_number_rows,
+    fetch_page_range_rows,
+    get_indexed_page_bounds,
+    keyword_search_chunks,
+)
 from app.services.tnpscmaster_connector import match_tnpscmaster_topics
 from app.services.vector_math import cosine_similarity, format_pgvector
 
@@ -400,8 +408,24 @@ def pyq_to_summary(q: PYQQuestion, relevance_score: Optional[float] = None) -> P
     )
 
 
-def _build_system_prompt(is_comparison: bool, is_short: bool, wants_practice: bool) -> str:
+def _build_system_prompt(
+    is_comparison: bool,
+    is_short: bool,
+    wants_practice: bool,
+    page_request: Optional[tuple[int, int]] = None,
+) -> str:
     style_instructions = []
+    if page_request:
+        p_start, p_end = page_request
+        page_desc = f"Page {p_start}" if p_start == p_end else f"Pages {p_start}–{p_end}"
+        style_instructions.append(
+            f"COMPLETE PAGE EXPLANATION MODE ({page_desc}): The student explicitly asked for a complete "
+            f"explanation of {page_desc} from the textbook. Cover EVERY heading, subheading, constitutional "
+            "article, committee, amendment, date, definition, table point, and bullet present in the "
+            f"<source_chunk> blocks for {page_desc} in logical reading order. Do NOT skip sections or "
+            "give only a brief summary unless the student asked for a short note. Stay 100% faithful "
+            "to the retrieved page content."
+        )
     if is_comparison:
         style_instructions.append(
             "The student is asking for a comparison. Include a clean Markdown comparison table."
@@ -485,51 +509,168 @@ def run_rag_query(
 
     search_query = build_contextual_search_query(user_query, recent_history)
     embedding_provider = get_embedding_provider()
-    query_vector = embedding_provider.embed_query(search_query)
 
-    # Parallel Knowledge Base Retrieval (strictly separate pipelines)
-    textbook_chunks = retrieve_textbook_chunks(
-        db,
-        query_text=search_query,
-        query_vector=query_vector,
-        subject_filter=subject_filter,
-    )
+    page_request = extract_page_request(user_query)
+    chapter_request = extract_chapter_request(user_query)
 
-    # For comparison questions ("Difference between X and Y"), ensure both sides are retrieved
-    comp_sides = _extract_comparison_sides(search_query)
-    if comp_sides:
-        left_q, right_q = comp_sides
-        seen_ids = {c.chunk_id for c in textbook_chunks}
-        merged = list(textbook_chunks[:4])
-        for side_q in (left_q, right_q):
-            side_vec = embedding_provider.embed_query(side_q)
-            side_chunks = retrieve_textbook_chunks(
-                db,
-                query_text=side_q,
-                query_vector=side_vec,
-                subject_filter=subject_filter,
-                top_k=3,
+    textbook_chunks: list[RetrievedChunk] = []
+    pyq_search_query = search_query
+    query_vector: Optional[list[float]] = None
+
+    # 1. Exact Page / Page-Range Lookup (e.g., "Explain me the 20th page", "Explain page 127")
+    if page_request:
+        p_start, p_end = page_request
+        page_rows = fetch_page_range_rows(db, p_start, p_end, subject_filter=subject_filter)
+        if not page_rows:
+            bounds = get_indexed_page_bounds(db, subject_filter=subject_filter)
+            page_label = f"Page {p_start}" if p_start == p_end else f"Pages {p_start}–{p_end}"
+            first_ch_note = (
+                f" ({bounds['first_chapter_name']})" if bounds.get("first_chapter_name") else ""
             )
-            for sc in side_chunks:
-                if sc.chunk_id not in seen_ids:
-                    seen_ids.add(sc.chunk_id)
-                    merged.append(sc)
-        textbook_chunks = merged[:8]
+            missing_page_msg = (
+                f"I couldn't find extractable text on PDF **{page_label}** of "
+                f"**{bounds['book_name']} ({bounds['edition']})**.\n\n"
+                "In the currently indexed PDF, some front-matter or table-of-contents pages "
+                "are scanned images with no text layer, or the requested page number is outside "
+                "the indexed textbook range.\n\n"
+                f"- **Available Indexed Pages:** Page {bounds['min_page']} to Page {bounds['max_page']}\n"
+                f"- **Chapter 1 Starts At:** Page {bounds['first_chapter_page']}{first_ch_note}\n\n"
+                f"Try asking for **Page {bounds['first_chapter_page']}** (Chapter 1) or **Page 127** "
+                "(Fundamental Rights), or browse exact pages and keywords in **Keyword & Page Search**."
+            )
+            return RAGResult(
+                answer=missing_page_msg,
+                is_grounded=False,
+                sources=[],
+                related_pyqs=[],
+                external_pyq_topics=[],
+                pyq_notice=NO_PYQ_MESSAGE if include_pyqs else None,
+            )
 
-    related_pyqs: list[PYQSummaryOut] = []
-    external_pyq_topics: list[ExternalPYQTopicOut] = []
-    pyq_notice: Optional[str] = None
-    if include_pyqs:
-        pyq_matches = retrieve_related_pyqs(
+        for chunk, doc, ver in page_rows[:12]:
+            textbook_chunks.append(
+                RetrievedChunk(
+                    chunk_id=chunk.id,
+                    document_id=doc.id,
+                    version_id=ver.id,
+                    book_name=doc.title,
+                    edition=ver.version_label,
+                    chapter_name=chunk.chapter_name,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    content=chunk.content,
+                    score=1.0,
+                )
+            )
+        # Anchor PYQ retrieval to the actual topic on the requested page(s)
+        page_chapters = list(dict.fromkeys(c.chapter_name for c in textbook_chunks if c.chapter_name))
+        page_snippet = " ".join(c.content[:220] for c in textbook_chunks[:2])
+        pyq_search_query = f"{' '.join(page_chapters)} {page_snippet}".strip() or search_query
+
+    # 2. Explicit Chapter Number Lookup (e.g., "Explain Chapter 8")
+    elif chapter_request:
+        chap_rows = fetch_chapter_number_rows(
+            db, chapter_request, subject_filter=subject_filter, limit=8
+        )
+        if chap_rows:
+            for chunk, doc, ver in chap_rows:
+                textbook_chunks.append(
+                    RetrievedChunk(
+                        chunk_id=chunk.id,
+                        document_id=doc.id,
+                        version_id=ver.id,
+                        book_name=doc.title,
+                        edition=ver.version_label,
+                        chapter_name=chunk.chapter_name,
+                        page_start=chunk.page_start,
+                        page_end=chunk.page_end,
+                        content=chunk.content,
+                        score=0.98,
+                    )
+                )
+            chap_title = textbook_chunks[0].chapter_name or f"Chapter {chapter_request}"
+            pyq_search_query = f"{chap_title} {user_query}".strip()
+
+    # 3. Default Hybrid Retrieval: Semantic Vector Search + Exact Keyword/FTS Boost
+    if not textbook_chunks:
+        query_vector = embedding_provider.embed_query(search_query)
+        textbook_chunks = retrieve_textbook_chunks(
             db,
             query_text=search_query,
             query_vector=query_vector,
             subject_filter=subject_filter,
         )
+
+        # For comparison questions ("Difference between X and Y"), ensure both sides are retrieved
+        comp_sides = _extract_comparison_sides(search_query)
+        if comp_sides:
+            left_q, right_q = comp_sides
+            seen_ids = {c.chunk_id for c in textbook_chunks}
+            merged = list(textbook_chunks[:4])
+            for side_q in (left_q, right_q):
+                side_vec = embedding_provider.embed_query(side_q)
+                side_chunks = retrieve_textbook_chunks(
+                    db,
+                    query_text=side_q,
+                    query_vector=side_vec,
+                    subject_filter=subject_filter,
+                    top_k=3,
+                )
+                for sc in side_chunks:
+                    if sc.chunk_id not in seen_ids:
+                        seen_ids.add(sc.chunk_id)
+                        merged.append(sc)
+            textbook_chunks = merged[:8]
+
+        # Hybrid Keyword/FTS boost for exact constitutional articles, acts, and terms
+        kw_query = user_query.strip() if " | Follow-up: " in search_query else search_query
+        if len(kw_query) >= 2:
+            kw_resp = keyword_search_chunks(
+                db,
+                query=kw_query,
+                subject_filter=subject_filter,
+                limit=4,
+            )
+            seen_ids = {c.chunk_id for c in textbook_chunks}
+            for hit in kw_resp.results:
+                if hit.chunk_id not in seen_ids and hit.match_score >= 0.55:
+                    seen_ids.add(hit.chunk_id)
+                    textbook_chunks.append(
+                        RetrievedChunk(
+                            chunk_id=hit.chunk_id,
+                            document_id=hit.document_id,
+                            version_id=hit.version_id,
+                            book_name=hit.book_name,
+                            edition=hit.edition,
+                            chapter_name=hit.chapter_name,
+                            page_start=hit.page_start,
+                            page_end=hit.page_end,
+                            content=hit.content,
+                            score=round(min(0.95, 0.45 + 0.45 * hit.match_score), 4),
+                        )
+                    )
+            textbook_chunks.sort(key=lambda item: item.score, reverse=True)
+            textbook_chunks = textbook_chunks[:8]
+
+    related_pyqs: list[PYQSummaryOut] = []
+    external_pyq_topics: list[ExternalPYQTopicOut] = []
+    pyq_notice: Optional[str] = None
+    if include_pyqs:
+        pyq_vector = (
+            query_vector
+            if query_vector is not None and pyq_search_query == search_query
+            else embedding_provider.embed_query(pyq_search_query)
+        )
+        pyq_matches = retrieve_related_pyqs(
+            db,
+            query_text=pyq_search_query,
+            query_vector=pyq_vector,
+            subject_filter=subject_filter,
+        )
         related_pyqs = [pyq_to_summary(item.question, item.score) for item in pyq_matches]
         matched_chapters = [c.chapter_name for c in textbook_chunks if c.chapter_name]
         external_matches = match_tnpscmaster_topics(
-            query=search_query,
+            query=pyq_search_query,
             retrieved_chapters=matched_chapters,
             max_results=3,
         )
@@ -560,7 +701,9 @@ def run_rag_query(
         )
 
     is_comparison, is_short, wants_practice = _detect_response_style(user_query)
-    system_prompt = _build_system_prompt(is_comparison, is_short, wants_practice)
+    system_prompt = _build_system_prompt(
+        is_comparison, is_short, wants_practice, page_request=page_request
+    )
 
     llm_messages: list[dict[str, str]] = []
     for msg in recent_history[-4:]:
@@ -593,7 +736,11 @@ def run_rag_query(
             book_name=c.book_name,
             edition=c.edition,
             chapter_name=c.chapter_name,
-            page_number=c.page_start,
+            page_number=(
+                page_request[0]
+                if page_request and c.page_start <= page_request[0] <= c.page_end
+                else c.page_start
+            ),
             excerpt=c.content[:260].strip() + ("..." if len(c.content) > 260 else ""),
             relevance_score=c.score,
         )

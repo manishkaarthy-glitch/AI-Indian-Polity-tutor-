@@ -28,6 +28,7 @@ interface AppLayoutProps {
 const NAV_ITEMS = [
   { label: "Home", to: "/", icon: Home },
   { label: "AI Chat Tutor", to: "/chat", icon: MessageSquareText },
+  { label: "Keyword & Page Search", to: "/search", icon: Search },
   { label: "PYQ Practice", to: "/practice", icon: FileText },
   { label: "Mock Tests", to: "/practice?mode=multi_test", icon: ClipboardCheck },
   { label: "Study Materials", to: "/materials", icon: BookOpen },
@@ -52,7 +53,17 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
     const q = searchQuery.trim();
     if (!q) return;
     setSearchQuery("");
-    navigate("/chat", { state: { initialQuery: q } });
+    // Route natural questions & "explain page N" directly to AI Chat Tutor;
+    // route concise keyword/article lookups directly to Keyword & Page Search.
+    const looksLikeQuestionOrExplain =
+      /\?$/.test(q) ||
+      /^(explain|describe|compare|what|why|how|who|which|difference|summarize|tell|list|give)\b/i.test(q) ||
+      /\b(\d{1,4}\s*(st|nd|rd|th)\s+page|page\s*(no\.?|#)?\s*\d{1,4})\b/i.test(q);
+    if (looksLikeQuestionOrExplain) {
+      navigate("/chat", { state: { initialQuery: q } });
+    } else {
+      navigate(`/search?tab=keywords&q=${encodeURIComponent(q)}`);
+    }
   };
 
   const isNavActive = (to: string) => {
@@ -194,7 +205,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search topics like Constitution, Fundamental Rights, Parliament..."
+                  placeholder="Search keywords (Article 32, Sarkaria) or ask 'Explain page 127'..."
                   className="w-full rounded-full border border-white/15 bg-[#121836]/90 py-2.5 pl-10 pr-4 text-xs text-white placeholder:text-slate-400 transition focus:border-indigo-400/70 focus:bg-[#161D42] focus:outline-none focus:ring-2 focus:ring-indigo-500/25 sm:text-sm"
                 />
               </form>

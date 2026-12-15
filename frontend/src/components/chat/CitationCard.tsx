@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { Link } from "react-router-dom";
 import { BookOpen, ChevronDown, ChevronUp } from "lucide-react";
 import type { SourceReference } from "../../types/api";
 
@@ -30,19 +31,32 @@ export const CitationCard: React.FC<Props> = ({ sources }) => {
       </button>
 
       <div className="mt-2.5 flex flex-wrap gap-1.5">
-        {sources.map((src, idx) => (
-          <span
-            key={src.chunk_id || idx}
-            className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-[#0A1D1B] px-2.5 py-1 text-xs font-medium text-emerald-100"
-          >
-            <span>{src.book_name}</span>
-            {src.edition && <span className="text-emerald-400">({src.edition})</span>}
-            {src.chapter_name && <span className="text-slate-300">• {src.chapter_name}</span>}
-            {src.page_number && (
-              <span className="font-bold text-amber-300">p.{src.page_number}</span>
-            )}
-          </span>
-        ))}
+        {sources.map((src, idx) =>
+          src.page_number ? (
+            <Link
+              key={src.chunk_id || idx}
+              to={`/search?tab=page&page=${src.page_number}`}
+              title={`Open Page ${src.page_number} in Page Reader`}
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-[#0A1D1B] px-2.5 py-1 text-xs font-medium text-emerald-100 transition hover:border-amber-400/60 hover:bg-emerald-950/90"
+            >
+              <span>{src.book_name}</span>
+              {src.edition && <span className="text-emerald-400">({src.edition})</span>}
+              {src.chapter_name && <span className="text-slate-300">• {src.chapter_name}</span>}
+              <span className="font-bold text-amber-300 underline decoration-amber-400/50 underline-offset-2">
+                p.{src.page_number}
+              </span>
+            </Link>
+          ) : (
+            <span
+              key={src.chunk_id || idx}
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-[#0A1D1B] px-2.5 py-1 text-xs font-medium text-emerald-100"
+            >
+              <span>{src.book_name}</span>
+              {src.edition && <span className="text-emerald-400">({src.edition})</span>}
+              {src.chapter_name && <span className="text-slate-300">• {src.chapter_name}</span>}
+            </span>
+          )
+        )}
       </div>
 
       {expanded && (
