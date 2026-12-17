@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 import math
 from typing import Optional
 
@@ -98,3 +99,14 @@ class LLMProvider(ABC):
         Generate a grounded response.
         `messages` is a list of dicts: [{"role": "user" | "assistant", "content": "..."}]
         """
+
+    def generate_stream(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        temperature: float = 0.2,
+    ) -> Iterator[str]:
+        """Stream text deltas; defaults to yielding the full `generate()` output."""
+        full = self.generate(system_prompt=system_prompt, messages=messages, temperature=temperature)
+        if full:
+            yield full

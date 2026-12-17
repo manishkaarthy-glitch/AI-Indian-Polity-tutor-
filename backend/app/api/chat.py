@@ -1,13 +1,16 @@
+import json
 from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import get_settings
 from app.core.limiter import limiter
 from app.db.models import ChatMessage, ChatSession, MessageSourceReference, PYQQuestion
 from app.db.session import get_db
+from app.providers.factory import get_llm_provider
 from app.schemas.chat import (
     ChatAskRequest,
     ChatAskResponse,
@@ -17,7 +20,14 @@ from app.schemas.chat import (
     ExternalPYQTopicOut,
     SourceReferenceOut,
 )
-from app.services.rag_pipeline import NO_PYQ_MESSAGE, pyq_to_summary, run_rag_query
+from app.services.rag_pipeline import (
+    INSUFFICIENT_INFO_MESSAGE,
+    NO_PYQ_MESSAGE,
+    RAGResult,
+    prepare_rag_context,
+    pyq_to_summary,
+    run_rag_query,
+)
 
 router = APIRouter(prefix="/chat", tags=["Student Chatbot"])
 settings = get_settings()
@@ -248,4 +258,203 @@ def ask_question(request: Request, payload: ChatAskRequest, db: Session = Depend
             is_grounded=rag_result.is_grounded,
             created_at=assistant_msg.created_at,
         ),
+    )
+
+
+def _persist_chat_turn(
+    db: Session,
+    *,
+    session: ChatSession,
+    user_query: str,
+    include_pyqs: bool,
+    rag_result: RAGResult,
+) -> ChatAskResponse:
+    user_msg = ChatMessage(
+        session_id=session.id,
+        role="user",
+        content=user_query,
+    )
+    db.add(user_msg)
+
+    assistant_msg = ChatMessage(
+        session_id=session.id,
+        role="assistant",
+        content=rag_result.answer,
+        structured_payload={
+            "is_grounded": rag_result.is_grounded,
+            "pyq_notice": rag_result.pyq_notice
+            or (NO_PYQ_MESSAGE if include_pyqs and not rag_result.related_pyqs else None),
+            "external_pyq_topics": [t.model_dump() for t in rag_result.external_pyq_topics],
+        },
+        related_pyq_ids=[str(p.id) for p in rag_result.related_pyqs],
+    )
+    db.add(assistant_msg)
+    db.flush()
+
+    for ref in rag_result.sources:
+        db.add(
+            MessageSourceReference(
+                message_id=assistant_msg.id,
+                document_id=ref.document_id,
+                version_id=ref.version_id,
+                chunk_id=ref.chunk_id,
+                book_name=ref.book_name,
+                edition=ref.edition,
+                chapter_name=ref.chapter_name,
+                page_number=ref.page_number,
+                excerpt=ref.excerpt,
+                relevance_score=ref.relevance_score,
+            )
+        )
+
+    session.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(session)
+    db.refresh(user_msg)
+    db.refresh(assistant_msg)
+
+    return ChatAskResponse(
+        session=ChatSessionOut.model_validate(session),
+        user_message=ChatMessageOut(
+            id=user_msg.id,
+            session_id=user_msg.session_id,
+            role="user",
+            content=user_msg.content,
+            source_references=[],
+            related_pyqs=[],
+            pyq_notice=None,
+            is_grounded=True,
+            created_at=user_msg.created_at,
+        ),
+        assistant_message=ChatMessageOut(
+            id=assistant_msg.id,
+            session_id=assistant_msg.session_id,
+            role="assistant",
+            content=assistant_msg.content,
+            source_references=rag_result.sources,
+            related_pyqs=rag_result.related_pyqs,
+            external_pyq_topics=rag_result.external_pyq_topics,
+            pyq_notice=rag_result.pyq_notice,
+            is_grounded=rag_result.is_grounded,
+            created_at=assistant_msg.created_at,
+        ),
+    )
+
+
+def _sse_event(event_name: str, data: dict) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+@router.post("/ask/stream")
+@limiter.limit(settings.rate_limit_chat)
+def ask_question_stream(request: Request, payload: ChatAskRequest, db: Session = Depends(get_db)):
+    """
+    Live Server-Sent Events (SSE) endpoint for fast time-to-first-token answers:
+      - event: meta  -> session + retrieved sources + PYQs (sent right after retrieval)
+      - event: delta -> incremental answer text chunks as the LLM generates them
+      - event: done  -> final persisted ChatAskResponse payload
+      - event: error -> clean error detail if generation fails
+    """
+    if payload.session_id:
+        session = (
+            db.query(ChatSession)
+            .filter(ChatSession.id == payload.session_id, ChatSession.client_id == payload.client_id)
+            .first()
+        )
+        if not session:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+    else:
+        title = payload.message.strip()[:72]
+        if len(payload.message.strip()) > 72:
+            title += "..."
+        session = ChatSession(
+            client_id=payload.client_id,
+            title=title or "New Polity Chat",
+            subject_filter=payload.subject_filter,
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+
+    if session.title == "New Polity Chat":
+        trimmed = payload.message.strip()
+        session.title = trimmed[:72] + ("..." if len(trimmed) > 72 else "")
+
+    clean_query = payload.message.strip()
+    try:
+        prepared = prepare_rag_context(
+            db,
+            session=session,
+            user_query=clean_query,
+            subject_filter=payload.subject_filter or session.subject_filter,
+            include_pyqs=payload.include_pyqs,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+    def event_generator():
+        if prepared.immediate_result is not None:
+            response_obj = _persist_chat_turn(
+                db,
+                session=session,
+                user_query=clean_query,
+                include_pyqs=payload.include_pyqs,
+                rag_result=prepared.immediate_result,
+            )
+            yield _sse_event("done", response_obj.model_dump(mode="json"))
+            return
+
+        yield _sse_event(
+            "meta",
+            {
+                "session": ChatSessionOut.model_validate(session).model_dump(mode="json"),
+                "source_references": [s.model_dump(mode="json") for s in prepared.sources],
+                "related_pyqs": [p.model_dump(mode="json") for p in prepared.related_pyqs],
+                "external_pyq_topics": [t.model_dump(mode="json") for t in prepared.external_pyq_topics],
+                "pyq_notice": prepared.pyq_notice,
+            },
+        )
+
+        collected: list[str] = []
+        try:
+            llm_provider = get_llm_provider()
+            for delta in llm_provider.generate_stream(
+                system_prompt=prepared.system_prompt,
+                messages=prepared.llm_messages,
+                temperature=0.15,
+            ):
+                if delta:
+                    collected.append(delta)
+                    yield _sse_event("delta", {"text": delta})
+        except Exception as exc:
+            yield _sse_event("error", {"detail": str(exc)})
+            return
+
+        answer = "".join(collected).strip() or INSUFFICIENT_INFO_MESSAGE
+        is_grounded = INSUFFICIENT_INFO_MESSAGE.lower() not in answer.lower()
+        rag_result = RAGResult(
+            answer=answer,
+            is_grounded=is_grounded,
+            sources=prepared.sources if is_grounded else [],
+            related_pyqs=prepared.related_pyqs,
+            external_pyq_topics=prepared.external_pyq_topics,
+            pyq_notice=prepared.pyq_notice,
+        )
+        response_obj = _persist_chat_turn(
+            db,
+            session=session,
+            user_query=clean_query,
+            include_pyqs=payload.include_pyqs,
+            rag_result=rag_result,
+        )
+        yield _sse_event("done", response_obj.model_dump(mode="json"))
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )

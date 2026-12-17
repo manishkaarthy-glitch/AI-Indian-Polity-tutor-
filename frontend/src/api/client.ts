@@ -125,6 +125,88 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  askQuestionStream: async (
+    payload: {
+      client_id: string;
+      session_id?: string | null;
+      message: string;
+      subject_filter?: string | null;
+      include_pyqs?: boolean;
+    },
+    callbacks: {
+      onMeta?: (meta: {
+        session: ChatSession;
+        source_references: ChatMessage["source_references"];
+        related_pyqs: ChatMessage["related_pyqs"];
+        external_pyq_topics?: ChatMessage["external_pyq_topics"];
+        pyq_notice?: string | null;
+      }) => void;
+      onDelta?: (delta: string) => void;
+    }
+  ): Promise<ChatAskResponse> => {
+    const response = await fetch(`${API_BASE}/chat/ask/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok || !response.body) {
+      let detail = `Request failed with status ${response.status}`;
+      try {
+        const errJson = await response.json();
+        if (errJson && typeof errJson.detail === "string") detail = errJson.detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalResponse: ChatAskResponse | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let sepIndex = buffer.indexOf("\n\n");
+      while (sepIndex !== -1) {
+        const rawBlock = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        sepIndex = buffer.indexOf("\n\n");
+
+        let eventName = "message";
+        const dataLines: string[] = [];
+        for (const line of rawBlock.split(/\r?\n/)) {
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (dataLines.length === 0) continue;
+        const parsed = JSON.parse(dataLines.join("\n"));
+
+        if (eventName === "meta" && callbacks.onMeta) {
+          callbacks.onMeta(parsed);
+        } else if (eventName === "delta" && callbacks.onDelta && typeof parsed.text === "string") {
+          callbacks.onDelta(parsed.text);
+        } else if (eventName === "done") {
+          finalResponse = parsed as ChatAskResponse;
+        } else if (eventName === "error") {
+          throw new Error(parsed.detail || "Streaming generation failed.");
+        }
+      }
+    }
+
+    if (!finalResponse) {
+      throw new Error("Stream ended before completion.");
+    }
+    return finalResponse;
+  },
+
   // Keyword, Exact Page & Chapter Search
   searchKeywords: (params: {
     q: string;

@@ -90,6 +90,18 @@ class RAGResult:
     pyq_notice: Optional[str]
 
 
+@dataclass
+class PreparedRAGContext:
+    """Prepared retrieval context & LLM prompt ready for synchronous or streaming generation."""
+    immediate_result: Optional[RAGResult] = None
+    system_prompt: str = ""
+    llm_messages: list[dict[str, str]] = field(default_factory=list)
+    sources: list[SourceReferenceOut] = field(default_factory=list)
+    related_pyqs: list[PYQSummaryOut] = field(default_factory=list)
+    external_pyq_topics: list[ExternalPYQTopicOut] = field(default_factory=list)
+    pyq_notice: Optional[str] = None
+
+
 def sanitize_retrieved_text(content: str) -> str:
     """Neutralize potential prompt-injection strings embedded inside uploaded PDFs."""
     sanitized = content
@@ -573,7 +585,7 @@ def _expand_chunks_for_complete_pages_and_topics(
                 )
             )
 
-    # 2. Full backwards + forwards topic-span walk for top seeds AND every seed in the dominant chapter
+    # 2. Full backwards + forwards topic-span walk using ONE batched DB query per (version_id, chapter)
     dominant_chapter = (seed_chunks[0].chapter_name or "").strip().lower()
     walk_seeds: list[RetrievedChunk] = []
     walk_seen: set[UUID] = set()
@@ -583,6 +595,30 @@ def _expand_chunks_for_complete_pages_and_topics(
             if seed.chunk_id not in walk_seen:
                 walk_seen.add(seed.chunk_id)
                 walk_seeds.append(seed)
+
+    # Batch window fetches by (version_id, chapter_name_lower) -> 1 DB round-trip per chapter instead of N
+    chapter_windows: dict[tuple[UUID, str], dict[int, tuple]] = {}
+    groups: dict[tuple[UUID, str], tuple[Optional[str], int, int]] = {}
+    for seed in walk_seeds:
+        ch_key = (seed.chapter_name or "").strip().lower()
+        gkey = (seed.version_id, ch_key)
+        lo = seed.chunk_index - max_topic_walk
+        hi = seed.chunk_index + max_topic_walk
+        if gkey not in groups:
+            groups[gkey] = (seed.chapter_name, lo, hi)
+        else:
+            cname, prev_lo, prev_hi = groups[gkey]
+            groups[gkey] = (cname, min(prev_lo, lo), max(prev_hi, hi))
+
+    for gkey, (cname, lo, hi) in groups.items():
+        w_rows = fetch_same_chapter_window_chunks(
+            db,
+            version_id=gkey[0],
+            chapter_name=cname,
+            min_index=lo,
+            max_index=hi,
+        )
+        chapter_windows[gkey] = {row[0].chunk_index: row for row in w_rows}
 
     for seed in walk_seeds:
         seed_meta = seed.chunk_metadata or {}
@@ -599,14 +635,7 @@ def _expand_chunks_for_complete_pages_and_topics(
             forward_topics.add(seed_active)
         backward_topics = {seed_active} if seed_active else set()
 
-        window_rows = fetch_same_chapter_window_chunks(
-            db,
-            version_id=seed.version_id,
-            chapter_name=seed.chapter_name,
-            min_index=seed.chunk_index - max_topic_walk,
-            max_index=seed.chunk_index + max_topic_walk,
-        )
-        by_idx = {row[0].chunk_index: row for row in window_rows}
+        by_idx = chapter_windows.get((seed.version_id, (seed.chapter_name or "").strip().lower()), {})
 
         def _append_row(row_tuple, step_distance: int) -> None:
             chunk, doc, ver = row_tuple
@@ -679,8 +708,7 @@ def _expand_chunks_for_complete_pages_and_topics(
             else:
                 break
 
-    # 3. Bridge small 1-to-2 page gaps inside the dominant chapter so multi-section topics
-    #    (e.g. Pages 94..95 and 97..108 -> pulls Page 96 too!) never miss a single bridge page.
+    # 3. Bridge small 1-to-2 page gaps inside the dominant chapter using already-fetched window cache
     if dominant_chapter:
         dom_chunks = [
             c for c in expanded if (c.chapter_name or "").strip().lower() == dominant_chapter
@@ -697,12 +725,19 @@ def _expand_chunks_for_complete_pages_and_topics(
                         for mid in range(a + 1, b):
                             gap_indices.add(mid)
                 if gap_indices:
-                    bridge_rows = fetch_neighbor_and_page_chunks(
-                        db,
-                        version_id=ver_id,
-                        page_numbers=set(),
-                        neighbor_indices=gap_indices,
+                    cached = chapter_windows.get((ver_id, dominant_chapter), {})
+                    missing_from_cache = {idx for idx in gap_indices if idx not in cached}
+                    extra_rows = (
+                        fetch_neighbor_and_page_chunks(
+                            db,
+                            version_id=ver_id,
+                            page_numbers=set(),
+                            neighbor_indices=missing_from_cache,
+                        )
+                        if missing_from_cache
+                        else []
                     )
+                    bridge_rows = [cached[idx] for idx in sorted(gap_indices) if idx in cached] + list(extra_rows)
                     top_dom_score = max(c.score for c in v_chunks)
                     for chunk, doc, ver in bridge_rows:
                         if chunk.id in seen_ids:
@@ -727,6 +762,16 @@ def _expand_chunks_for_complete_pages_and_topics(
                                 chunk_metadata=cand_meta,
                             )
                         )
+
+        # Prune off-topic secondary chapters when the dominant chapter already provides
+        # comprehensive multi-page coverage (and the user isn't asking for a comparison),
+        # dramatically cutting prompt bloat & LLM latency without dropping any topic line.
+        is_comparison_q = bool(_extract_comparison_sides(query_text))
+        dom_final = [
+            c for c in expanded if (c.chapter_name or "").strip().lower() == dominant_chapter
+        ]
+        if not is_comparison_q and len(dom_final) >= 4:
+            expanded = dom_final
 
     return _fit_chunks_to_context_budget(
         expanded,
@@ -830,17 +875,17 @@ def _format_context_block(chunks: list[RetrievedChunk]) -> str:
     return "\n\n".join(blocks)
 
 
-def run_rag_query(
+def prepare_rag_context(
     db: Session,
     *,
     session: ChatSession,
     user_query: str,
     subject_filter: Optional[str] = None,
     include_pyqs: bool = True,
-) -> RAGResult:
+) -> PreparedRAGContext:
     """
-    Combined Parallel Retrieval Pipeline (Prompts 1 + 2):
-    Query Understanding -> Textbook RAG + PYQ Hybrid Search -> Relevance Filtering -> Grounded Generation.
+    Execute fast Retrieval + Expansion + PYQ Matching + Prompt Construction.
+    Shared by both synchronous `run_rag_query` and live SSE streaming `/api/chat/ask/stream`.
     """
     recent_history = (
         db.query(ChatMessage)
@@ -882,13 +927,15 @@ def run_rag_query(
                 f"Try asking for **Page {bounds['first_chapter_page']}** (Chapter 1) or **Page 127** "
                 "(Fundamental Rights), or browse exact pages and keywords in **Keyword & Page Search**."
             )
-            return RAGResult(
-                answer=missing_page_msg,
-                is_grounded=False,
-                sources=[],
-                related_pyqs=[],
-                external_pyq_topics=[],
-                pyq_notice=NO_PYQ_MESSAGE if include_pyqs else None,
+            return PreparedRAGContext(
+                immediate_result=RAGResult(
+                    answer=missing_page_msg,
+                    is_grounded=False,
+                    sources=[],
+                    related_pyqs=[],
+                    external_pyq_topics=[],
+                    pyq_notice=NO_PYQ_MESSAGE if include_pyqs else None,
+                )
             )
 
         settings = get_settings()
@@ -1068,9 +1115,15 @@ def run_rag_query(
                         merged.append(sc)
             textbook_chunks = merged[: settings.max_context_chunks]
 
-        # Hybrid Keyword/FTS boost for exact constitutional articles, acts, and terms
+        # Hybrid Keyword/FTS boost: run when query contains exact numbers/articles/acts or when
+        # exact heading + vector hits are not yet strong, saving ~0.6s on already-strong semantic matches.
         kw_query = user_query.strip() if " | Follow-up: " in search_query else search_query
-        if len(kw_query) >= 2:
+        top_score = textbook_chunks[0].score if textbook_chunks else 0.0
+        has_exact_num = bool(re.search(r"\d", kw_query))
+        should_run_fts = len(kw_query) >= 2 and (
+            has_exact_num or (not exact_topic_rows and top_score < 0.80) or not textbook_chunks
+        )
+        if should_run_fts:
             kw_resp = keyword_search_chunks(
                 db,
                 query=kw_query,
@@ -1112,6 +1165,7 @@ def run_rag_query(
                             chunk_metadata=cmeta,
                         )
                     )
+        if textbook_chunks:
             textbook_chunks.sort(key=lambda item: item.score, reverse=True)
             seed_cap = max(settings.textbook_top_k, len(exact_topic_rows))
             textbook_chunks = textbook_chunks[: min(seed_cap, settings.max_context_chunks)]
@@ -1163,13 +1217,15 @@ def run_rag_query(
 
     # Strict Grounding Gate: refuse to fabricate if no relevant textbook chunks exist
     if not textbook_chunks:
-        return RAGResult(
-            answer=INSUFFICIENT_INFO_MESSAGE,
-            is_grounded=False,
-            sources=[],
-            related_pyqs=related_pyqs,
-            external_pyq_topics=external_pyq_topics,
-            pyq_notice=pyq_notice,
+        return PreparedRAGContext(
+            immediate_result=RAGResult(
+                answer=INSUFFICIENT_INFO_MESSAGE,
+                is_grounded=False,
+                sources=[],
+                related_pyqs=related_pyqs,
+                external_pyq_topics=external_pyq_topics,
+                pyq_notice=pyq_notice,
+            )
         )
 
     is_comparison, is_short, wants_practice = _detect_response_style(user_query)
@@ -1197,13 +1253,6 @@ def run_rag_query(
         }
     )
 
-    llm_provider = get_llm_provider()
-    answer = llm_provider.generate(system_prompt=system_prompt, messages=llm_messages, temperature=0.15)
-    if not answer:
-        answer = INSUFFICIENT_INFO_MESSAGE
-
-    is_grounded = INSUFFICIENT_INFO_MESSAGE.lower() not in answer.lower()
-
     sources = [
         SourceReferenceOut(
             document_id=c.document_id,
@@ -1221,13 +1270,57 @@ def run_rag_query(
             relevance_score=c.score,
         )
         for c in textbook_chunks
-    ] if is_grounded else []
+    ]
 
-    return RAGResult(
-        answer=answer,
-        is_grounded=is_grounded,
+    return PreparedRAGContext(
+        immediate_result=None,
+        system_prompt=system_prompt,
+        llm_messages=llm_messages,
         sources=sources,
         related_pyqs=related_pyqs,
         external_pyq_topics=external_pyq_topics,
         pyq_notice=pyq_notice,
+    )
+
+
+def run_rag_query(
+    db: Session,
+    *,
+    session: ChatSession,
+    user_query: str,
+    subject_filter: Optional[str] = None,
+    include_pyqs: bool = True,
+) -> RAGResult:
+    """
+    Combined Parallel Retrieval Pipeline (Prompts 1 + 2):
+    Query Understanding -> Textbook RAG + PYQ Hybrid Search -> Relevance Filtering -> Grounded Generation.
+    """
+    prepared = prepare_rag_context(
+        db,
+        session=session,
+        user_query=user_query,
+        subject_filter=subject_filter,
+        include_pyqs=include_pyqs,
+    )
+    if prepared.immediate_result is not None:
+        return prepared.immediate_result
+
+    llm_provider = get_llm_provider()
+    answer = llm_provider.generate(
+        system_prompt=prepared.system_prompt,
+        messages=prepared.llm_messages,
+        temperature=0.15,
+    )
+    if not answer:
+        answer = INSUFFICIENT_INFO_MESSAGE
+
+    is_grounded = INSUFFICIENT_INFO_MESSAGE.lower() not in answer.lower()
+
+    return RAGResult(
+        answer=answer,
+        is_grounded=is_grounded,
+        sources=prepared.sources if is_grounded else [],
+        related_pyqs=prepared.related_pyqs,
+        external_pyq_topics=prepared.external_pyq_topics,
+        pyq_notice=prepared.pyq_notice,
     )

@@ -151,7 +151,7 @@ export const ChatPage: React.FC = () => {
     setSending(true);
 
     const optimisticUser: ChatMessage = {
-      id: `temp-${Date.now()}`,
+      id: `temp-user-${Date.now()}`,
       session_id: activeSessionId || "pending",
       role: "user",
       content: query,
@@ -160,20 +160,72 @@ export const ChatPage: React.FC = () => {
       is_grounded: true,
       created_at: new Date().toISOString(),
     };
+    const streamingId = `temp-assistant-${Date.now()}`;
+    let streamStarted = false;
     setMessages((prev) => [...prev, optimisticUser]);
 
     try {
-      const res = await api.askQuestion({
-        client_id: clientId,
-        session_id: activeSessionId,
-        message: query,
-        subject_filter: subjectFilter === "All Subjects" ? null : subjectFilter,
-        include_pyqs: true,
-      });
+      const res = await api.askQuestionStream(
+        {
+          client_id: clientId,
+          session_id: activeSessionId,
+          message: query,
+          subject_filter: subjectFilter === "All Subjects" ? null : subjectFilter,
+          include_pyqs: true,
+        },
+        {
+          onMeta: (meta) => {
+            setActiveSessionId(meta.session.id);
+            streamStarted = true;
+            setMessages((prev) => {
+              const withoutStream = prev.filter((m) => m.id !== streamingId);
+              return [
+                ...withoutStream,
+                {
+                  id: streamingId,
+                  session_id: meta.session.id,
+                  role: "assistant",
+                  content: "",
+                  source_references: meta.source_references || [],
+                  related_pyqs: meta.related_pyqs || [],
+                  external_pyq_topics: meta.external_pyq_topics || [],
+                  pyq_notice: meta.pyq_notice ?? null,
+                  is_grounded: true,
+                  created_at: new Date().toISOString(),
+                },
+              ];
+            });
+          },
+          onDelta: (delta) => {
+            if (!streamStarted) {
+              streamStarted = true;
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: streamingId,
+                  session_id: activeSessionId || "pending",
+                  role: "assistant",
+                  content: delta,
+                  source_references: [],
+                  related_pyqs: [],
+                  is_grounded: true,
+                  created_at: new Date().toISOString(),
+                },
+              ]);
+              return;
+            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === streamingId ? { ...m, content: m.content + delta } : m
+              )
+            );
+          },
+        }
+      );
 
       setActiveSessionId(res.session.id);
       setMessages((prev) => [
-        ...prev.filter((m) => m.id !== optimisticUser.id),
+        ...prev.filter((m) => m.id !== optimisticUser.id && m.id !== streamingId),
         res.user_message,
         res.assistant_message,
       ]);
@@ -183,7 +235,9 @@ export const ChatPage: React.FC = () => {
         return [res.session, ...without];
       });
     } catch (err) {
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
+      setMessages((prev) =>
+        prev.filter((m) => m.id !== optimisticUser.id && m.id !== streamingId)
+      );
       setError(
         err instanceof Error
           ? err.message
@@ -363,14 +417,17 @@ export const ChatPage: React.FC = () => {
                     );
                   })}
 
-                  {sending && (
-                    <div className="flex justify-start">
-                      <div className="glass-card flex items-center gap-3 px-5 py-4 text-xs text-slate-200 sm:text-sm">
-                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-400" />
-                        <span>Searching Laxmikanth &amp; TNPSC PYQ knowledge bases...</span>
+                  {sending &&
+                    !messages.some(
+                      (m) => m.id.startsWith("temp-assistant-") && m.content.length > 0
+                    ) && (
+                      <div className="flex justify-start">
+                        <div className="glass-card flex items-center gap-3 px-5 py-4 text-xs text-slate-200 sm:text-sm">
+                          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-400" />
+                          <span>Searching Laxmikanth &amp; TNPSC PYQ knowledge bases...</span>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    )}
                   <div ref={bottomRef} />
                 </div>
               )}
