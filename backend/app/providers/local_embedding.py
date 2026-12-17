@@ -1,7 +1,7 @@
 import os
 
 from app.core.logging import get_logger
-from app.providers.base import EmbeddingProvider
+from app.providers.base import EmbeddingProvider, mean_pool_vectors, split_text_for_embedding
 
 logger = get_logger(__name__)
 
@@ -11,9 +11,9 @@ _cached_models: dict[str, object] = {}
 class LocalFastEmbedProvider(EmbeddingProvider):
     """
     Zero-cost, zero-rate-limit compact ONNX embedding provider using FastEmbed.
-    Default model `BAAI/bge-small-en-v1.5` (~67 MB) fits cleanly inside serverless
-    `/tmp` budgets and is zero-padded to match `dimensions` (768) while preserving
-    exact cosine similarity.
+    Default model `BAAI/bge-small-en-v1.5` (~67 MB) has a 512-token window; long
+    page/topic chunks are embedded via overlapping 1,500-char windows and
+    length-weighted mean-pooled so 100% of the chunk is searchable semantically.
     """
 
     def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5", dimensions: int = 768):
@@ -55,12 +55,26 @@ class LocalFastEmbedProvider(EmbeddingProvider):
         if not texts:
             return []
         model = self._get_model()
-        safe_texts = [t[:6000] if t else " " for t in texts]
+        # Expand any long complete-page chunk into overlapping 1,500-char sub-windows
+        # so the 512-token ONNX model never drops the second half of a page or topic.
+        flat_windows: list[str] = []
+        slices: list[tuple[int, int, list[float]]] = []
+        for t in texts:
+            wins = split_text_for_embedding(t, window_chars=1500, overlap_chars=200)
+            start = len(flat_windows)
+            flat_windows.extend(wins)
+            slices.append((start, len(flat_windows), [float(len(w)) for w in wins]))
+
+        flat_vectors: list[list[float]] = []
+        for idx, vec in enumerate(model.embed(flat_windows, batch_size=32)):
+            flat_vectors.append(self._fit_dims(vec))
+            if (idx + 1) % 500 == 0 or (idx + 1) == len(flat_windows):
+                logger.info("Embedded %d/%d windows locally", idx + 1, len(flat_windows))
+
         vectors: list[list[float]] = []
-        for idx, vec in enumerate(model.embed(safe_texts, batch_size=32)):
-            vectors.append(self._fit_dims(vec))
-            if (idx + 1) % 500 == 0 or (idx + 1) == len(safe_texts):
-                logger.info("Embedded %d/%d chunks locally", idx + 1, len(safe_texts))
+        for start, end, weights in slices:
+            pooled = mean_pool_vectors(flat_vectors[start:end], weights=weights)
+            vectors.append(pooled)
         return vectors
 
     def embed_query(self, query: str) -> list[float]:

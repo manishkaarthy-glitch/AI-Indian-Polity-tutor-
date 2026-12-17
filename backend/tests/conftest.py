@@ -3,7 +3,10 @@ import io
 import math
 import os
 import re
+import textwrap
 from pathlib import Path
+
+os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "YES")
 
 import pytest
 from fastapi.testclient import TestClient
@@ -113,11 +116,11 @@ def make_pdf_bytes(pages_text: list[str]) -> bytes:
         text_obj = pdf.beginText(40, 750)
         text_obj.setFont("Helvetica", 10)
         for line in page_content.splitlines():
-            # Wrap long lines so ReportLab never clips text
-            while len(line) > 95:
-                text_obj.textLine(line[:95])
-                line = line[95:]
-            text_obj.textLine(line)
+            if not line.strip():
+                text_obj.textLine("")
+                continue
+            for wrapped in textwrap.wrap(line, width=92, break_long_words=False):
+                text_obj.textLine(wrapped)
         pdf.drawText(text_obj)
         pdf.showPage()
     pdf.save()

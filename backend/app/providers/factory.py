@@ -60,10 +60,16 @@ def get_llm_provider() -> LLMProvider:
         return GeminiLLMProvider(
             api_key=settings.gemini_api_key,
             model=settings.gemini_chat_model,
+            max_output_tokens=settings.llm_max_output_tokens,
+            auto_continue=settings.llm_auto_continue,
+            max_continuations=settings.llm_max_continuations,
         )
     if provider == "openai":
         return OpenAILLMProvider(
             api_key=settings.openai_api_key,
             model=settings.openai_chat_model,
+            max_output_tokens=settings.llm_max_output_tokens,
+            auto_continue=settings.llm_auto_continue,
+            max_continuations=settings.llm_max_continuations,
         )
     raise ValueError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")

@@ -50,13 +50,20 @@ class Settings(BaseSettings):
     openai_chat_model: str = "gpt-4o-mini"
     openai_embedding_model: str = "text-embedding-3-small"
 
-    # RAG Tuning
-    chunk_size: int = 1100
-    chunk_overlap: int = 180
-    textbook_top_k: int = 6
+    # RAG Tuning (Complete Page & Topic Chunking + Generous Context/Output Budgets)
+    chunk_size: int = 4500
+    chunk_overlap: int = 300
+    textbook_top_k: int = 10
     textbook_min_similarity: float = 0.35
+    max_context_chunks: int = 24
+    max_context_chars: int = 140000
     pyq_top_k: int = 5
     pyq_min_similarity: float = 0.38
+
+    # LLM Output Token Limits & Auto-Continuation
+    llm_max_output_tokens: int = 32768
+    llm_auto_continue: bool = True
+    llm_max_continuations: int = 5
 
     # Storage & Validation
     upload_dir: str = "storage"

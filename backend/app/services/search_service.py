@@ -60,8 +60,8 @@ def extract_page_request(query: str) -> Optional[tuple[int, int]]:
         if 1 <= start <= 5000 and 1 <= end <= 5000:
             if end < start:
                 start, end = end, start
-            # Cap single explanation to at most 5 pages so LLM output stays thorough
-            end = min(end, start + 4)
+            # Cap single explanation to at most 15 pages so LLM output stays thorough
+            end = min(end, start + 14)
             return start, end
 
     m_ord = PAGE_ORDINAL_BEFORE_RE.search(q)
@@ -229,7 +229,7 @@ def fetch_page_range_rows(
 
     raw_rows = (
         query.order_by(DocumentChunk.page_start.asc(), DocumentChunk.chunk_index.asc())
-        .limit(40)
+        .limit(100)
         .all()
     )
 
@@ -252,11 +252,12 @@ def fetch_chapter_number_rows(
     db: Session,
     chapter_number: int,
     subject_filter: Optional[str] = None,
-    limit: int = 8,
+    limit: int = 100,
 ) -> list[tuple[DocumentChunk, Document, DocumentVersion]]:
     """Fetch sequential chunks belonging to a specific chapter number (e.g. Chapter 8)."""
     prefix_space = f"CHAPTER {chapter_number} %"
     prefix_colon = f"CHAPTER {chapter_number}:%"
+    prefix_dash = f"CHAPTER {chapter_number}-%"
     query = (
         db.query(DocumentChunk, Document, DocumentVersion)
         .join(DocumentVersion, DocumentChunk.version_id == DocumentVersion.id)
@@ -267,6 +268,7 @@ def fetch_chapter_number_rows(
             (
                 DocumentChunk.chapter_name.ilike(prefix_space)
                 | DocumentChunk.chapter_name.ilike(prefix_colon)
+                | DocumentChunk.chapter_name.ilike(prefix_dash)
             ),
         )
     )
@@ -276,6 +278,276 @@ def fetch_chapter_number_rows(
     return (
         query.order_by(DocumentChunk.page_start.asc(), DocumentChunk.chunk_index.asc())
         .limit(limit)
+        .all()
+    )
+
+
+def fetch_chapter_title_rows(
+    db: Session,
+    title_phrases: list[str],
+    subject_filter: Optional[str] = None,
+    max_per_chapter: int = 16,
+    total_limit: int = 24,
+) -> list[tuple[DocumentChunk, Document, DocumentVersion]]:
+    """
+    Fetch sequential chunks for one or more indexed chapters matched by chapter title
+    (e.g. ['Historical Background', 'Making of the Constitution']), preserving exact
+    reading order and capping per chapter when combining multiple chapters so each
+    chapter gets complete core coverage within the context budget.
+    """
+    if not title_phrases:
+        return []
+
+    collected: list[tuple[DocumentChunk, Document, DocumentVersion]] = []
+    seen_ids: set = set()
+    for phrase in title_phrases:
+        clean = (phrase or "").strip()
+        if not clean:
+            continue
+        query = (
+            db.query(DocumentChunk, Document, DocumentVersion)
+            .join(DocumentVersion, DocumentChunk.version_id == DocumentVersion.id)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .filter(
+                DocumentVersion.is_active.is_(True),
+                DocumentVersion.status == "indexed",
+                DocumentChunk.chapter_name.ilike(f"%{clean}%"),
+            )
+        )
+        if subject_filter:
+            query = query.filter(Document.subject.ilike(subject_filter))
+
+        rows = (
+            query.order_by(DocumentChunk.page_start.asc(), DocumentChunk.chunk_index.asc())
+            .limit(max_per_chapter)
+            .all()
+        )
+        for row in rows:
+            if row[0].id not in seen_ids:
+                seen_ids.add(row[0].id)
+                collected.append(row)
+                if len(collected) >= total_limit:
+                    return collected
+    return collected
+
+
+def fetch_neighbor_and_page_chunks(
+    db: Session,
+    *,
+    version_id,
+    page_numbers: set[int],
+    neighbor_indices: set[int],
+) -> list[tuple[DocumentChunk, Document, DocumentVersion]]:
+    """
+    Fetch sibling chunks on the same page(s) and neighbor chunk indices
+    within the same active DocumentVersion so neither pages nor multi-page topics
+    are ever truncated halfway during retrieval.
+    """
+    if not page_numbers and not neighbor_indices:
+        return []
+
+    conditions = []
+    if page_numbers:
+        conditions.append(DocumentChunk.page_start.in_(page_numbers))
+    if neighbor_indices:
+        conditions.append(DocumentChunk.chunk_index.in_(neighbor_indices))
+
+    filter_expr = conditions[0] if len(conditions) == 1 else (conditions[0] | conditions[1])
+
+    return (
+        db.query(DocumentChunk, Document, DocumentVersion)
+        .join(DocumentVersion, DocumentChunk.version_id == DocumentVersion.id)
+        .join(Document, DocumentChunk.document_id == Document.id)
+        .filter(
+            DocumentVersion.id == version_id,
+            DocumentVersion.is_active.is_(True),
+            DocumentVersion.status == "indexed",
+            filter_expr,
+        )
+        .order_by(DocumentChunk.chunk_index.asc())
+        .all()
+    )
+
+
+def fetch_same_chapter_window_chunks(
+    db: Session,
+    *,
+    version_id,
+    chapter_name: Optional[str],
+    min_index: int,
+    max_index: int,
+) -> list[tuple[DocumentChunk, Document, DocumentVersion]]:
+    """
+    Fetch a contiguous window of chunks within the same DocumentVersion and chapter
+    so multi-page topics spanning 2-10+ pages can be walked end-to-end without missing a line.
+    """
+    query = (
+        db.query(DocumentChunk, Document, DocumentVersion)
+        .join(DocumentVersion, DocumentChunk.version_id == DocumentVersion.id)
+        .join(Document, DocumentChunk.document_id == Document.id)
+        .filter(
+            DocumentVersion.id == version_id,
+            DocumentVersion.is_active.is_(True),
+            DocumentVersion.status == "indexed",
+            DocumentChunk.chunk_index >= max(0, min_index),
+            DocumentChunk.chunk_index <= max_index,
+        )
+    )
+    if chapter_name:
+        query = query.filter(DocumentChunk.chapter_name.ilike(chapter_name))
+    return query.order_by(DocumentChunk.chunk_index.asc()).all()
+
+
+_TOPIC_QUERY_STRIP_RE = re.compile(
+    r"(?i)^(?:please\s+)?(?:explain|describe|tell\s+me\s+about|what\s+(?:is|are)|"
+    r"give\s+(?:me\s+)?(?:complete\s+|full\s+|detailed\s+)?(?:notes|explanation|summary|information)\s+(?:on|about|of|for)|"
+    r"(?:check\s+)?(?:complete\s+|full\s+)?information\s+(?:for|on|about|of)|"
+    r"write\s+(?:about|on)|elaborate\s+(?:on)?|discuss|check)\s+"
+)
+_TOPIC_QUERY_TAIL_RE = re.compile(
+    r"(?i)\s+(?:completely|in\s+detail|in\s+full|thoroughly|topic|from\s+(?:the\s+)?(?:book|laxmikanth).*|"
+    r"in\s+(?:the\s+)?(?:book|laxmikanth).*|from\s+indian\s+polity.*|with\s+key\s+tnpsc\s+points.*)[?.!]*$"
+)
+
+_TOPIC_STEM_STOPWORDS = {
+    "of", "the", "in", "to", "for", "and", "or", "a", "an", "on", "at", "by", "from", "with", "under", "about",
+}
+
+
+def _normalize_topic_stem(word: str) -> str:
+    """Normalize British/American suffixes (-isation/-ization/-ise/-ize) and plurals for heading matching."""
+    w = re.sub(r"[^a-z0-9]", "", (word or "").lower())
+    # Normalize common morphological & UK/US spelling variants
+    for suffix in ("isations", "izations", "isation", "ization", "ising", "izing", "ised", "ized", "ises", "izes", "ise", "ize"):
+        if len(w) > len(suffix) + 3 and w.endswith(suffix):
+            return w[: -len(suffix)]
+    if len(w) > 4 and w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
+    return w
+
+
+def _topic_stems(text: str) -> list[str]:
+    tokens = re.findall(r"[A-Za-z0-9]+", (text or "").lower())
+    stems = [_normalize_topic_stem(t) for t in tokens if len(t) >= 2 and t not in _TOPIC_STEM_STOPWORDS]
+    return [s for s in stems if len(s) >= 3]
+
+
+def extract_clean_topic_phrase(query: str) -> str:
+    """Extract the core topic phrase from a natural-language question."""
+    text = (query or "").strip().strip("?.!\"' ")
+    text = _TOPIC_QUERY_STRIP_RE.sub("", text).strip()
+    # Strip trailing qualifiers repeatedly (e.g. "completely from Laxmikanth")
+    for _ in range(3):
+        updated = _TOPIC_QUERY_TAIL_RE.sub("", text).strip()
+        if updated == text:
+            break
+        text = updated
+    text = re.sub(r"^(?:the|a|an)\s+", "", text, flags=re.IGNORECASE).strip()
+    return text
+
+
+def _heading_matches_topic(phrase_low: str, query_stems: list[str], heading_text: str) -> bool:
+    h = re.sub(r"\s+", " ", (heading_text or "")).strip().lower()
+    if not h:
+        return False
+    if phrase_low == h or (len(phrase_low) >= 6 and phrase_low in h):
+        return True
+    if len(query_stems) >= 2:
+        h_stems = set(_topic_stems(h))
+        if h_stems and all(qs in h_stems for qs in query_stems):
+            return True
+    return False
+
+
+def fetch_exact_topic_heading_rows(
+    db: Session,
+    query_text: str,
+    subject_filter: Optional[str] = None,
+    limit: int = 24,
+) -> list[tuple[DocumentChunk, Document, DocumentVersion]]:
+    """
+    Find active indexed chunks whose detected `topic_headings` or `active_topic`
+    match the requested topic phrase — including UK/US spelling & morphological variants
+    (e.g. 'Reorganisation of States' / 'Reorganization of States' -> 'PARLIAMENT'S POWER
+    TO REORGANISE THE STATES') — returning them in exact sequential reading order.
+    """
+    topic_phrase = extract_clean_topic_phrase(query_text)
+    if len(topic_phrase) < 4:
+        return []
+    # Skip comparison queries here so comparison dual-side retrieval handles both sides
+    if re.search(r"(?i)\b(?:difference|compare|versus|vs\.?|distinguish)\b", query_text):
+        return []
+
+    settings = get_settings()
+    phrase_low = re.sub(r"\s+", " ", topic_phrase).strip().lower()
+    query_stems = _topic_stems(topic_phrase)
+    # Anchor stem for fast SQL pre-filtering (longest distinctive stem, e.g. 'reorgan')
+    anchor_stem = max(query_stems, key=len) if query_stems else phrase_low[:8]
+
+    candidate_ids: list = []
+    if settings.is_postgres:
+        subject_clause = "AND LOWER(d.subject) = LOWER(:subject)" if subject_filter else ""
+        stmt = sql_text(
+            f"""
+            SELECT c.id, c.metadata
+            FROM public.document_chunks c
+            JOIN public.document_versions v ON v.id = c.version_id
+            JOIN public.documents d ON d.id = c.document_id
+            WHERE v.is_active = true
+              AND v.status = 'indexed'
+              AND (c.metadata::text ILIKE :phrase_like OR c.metadata::text ILIKE :stem_like)
+              {subject_clause}
+            ORDER BY c.chunk_index ASC
+            LIMIT :scan_limit
+            """
+        )
+        params: dict = {
+            "phrase_like": f"%{phrase_low}%",
+            "stem_like": f"%{anchor_stem}%",
+            "scan_limit": limit * 4,
+        }
+        if subject_filter:
+            params["subject"] = subject_filter
+        rows = db.execute(stmt, params).mappings().all()
+        for row in rows:
+            meta = row["metadata"] if isinstance(row["metadata"], dict) else {}
+            active_topic = str(meta.get("active_topic") or "")
+            headings = [str(h) for h in (meta.get("topic_headings") or []) if h]
+            if _heading_matches_topic(phrase_low, query_stems, active_topic) or any(
+                _heading_matches_topic(phrase_low, query_stems, h) for h in headings
+            ):
+                candidate_ids.append(row["id"])
+                if len(candidate_ids) >= limit:
+                    break
+    else:
+        q_light = (
+            db.query(DocumentChunk.id, DocumentChunk.chunk_metadata)
+            .join(DocumentVersion, DocumentChunk.version_id == DocumentVersion.id)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .filter(DocumentVersion.is_active.is_(True), DocumentVersion.status == "indexed")
+        )
+        if subject_filter:
+            q_light = q_light.filter(Document.subject.ilike(subject_filter))
+        for cid, meta in q_light.order_by(DocumentChunk.chunk_index.asc()).all():
+            meta_dict = meta if isinstance(meta, dict) else {}
+            active_topic = str(meta_dict.get("active_topic") or "")
+            headings = [str(h) for h in (meta_dict.get("topic_headings") or []) if h]
+            if _heading_matches_topic(phrase_low, query_stems, active_topic) or any(
+                _heading_matches_topic(phrase_low, query_stems, h) for h in headings
+            ):
+                candidate_ids.append(cid)
+                if len(candidate_ids) >= limit:
+                    break
+
+    if not candidate_ids:
+        return []
+
+    return (
+        db.query(DocumentChunk, Document, DocumentVersion)
+        .join(DocumentVersion, DocumentChunk.version_id == DocumentVersion.id)
+        .join(Document, DocumentChunk.document_id == Document.id)
+        .filter(DocumentChunk.id.in_(candidate_ids))
+        .order_by(DocumentChunk.chunk_index.asc())
         .all()
     )
 

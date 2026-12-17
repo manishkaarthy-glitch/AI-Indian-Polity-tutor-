@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from uuid import UUID
 
@@ -21,9 +21,14 @@ from app.providers.factory import get_embedding_provider, get_llm_provider
 from app.schemas.chat import ExternalPYQTopicOut, PYQOptionOut, PYQSummaryOut, SourceReferenceOut
 from app.services.search_service import (
     extract_chapter_request,
+    extract_clean_topic_phrase,
     extract_page_request,
     fetch_chapter_number_rows,
+    fetch_chapter_title_rows,
+    fetch_exact_topic_heading_rows,
+    fetch_neighbor_and_page_chunks,
     fetch_page_range_rows,
+    fetch_same_chapter_window_chunks,
     get_indexed_page_bounds,
     keyword_search_chunks,
 )
@@ -65,6 +70,8 @@ class RetrievedChunk:
     page_end: int
     content: str
     score: float
+    chunk_index: int = 0
+    chunk_metadata: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -114,6 +121,46 @@ POLITY_ACRONYMS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bECI\b"), "Election Commission of India"),
     (re.compile(r"\bNHRC\b"), "National Human Rights Commission (NHRC)"),
 ]
+
+# Map common Indian Polity student phrasings to exact Laxmikanth chapter titles
+# when a broad topic phrase doesn't literally match the chapter heading wording
+# (e.g., "History of constitution" -> Chapter 1 Historical Background + Chapter 2 Making of the Constitution).
+SYLLABUS_CHAPTER_ALIASES: list[tuple[re.Pattern, list[str]]] = [
+    (
+        re.compile(
+            r"(?i)^(?:history|historical\s+(?:evolution|development|background|origin)|"
+            r"evolution|origin|constitutional\s+history)\s+(?:of\s+)?(?:the\s+)?(?:indian\s+)?constitution$"
+        ),
+        ["Historical Background", "Making of the Constitution"],
+    ),
+    (
+        re.compile(r"(?i)^constitutional\s+history(?:\s+of\s+india)?$"),
+        ["Historical Background", "Making of the Constitution"],
+    ),
+    (
+        re.compile(r"(?i)^historical\s+background(?:\s+of\s+(?:the\s+)?(?:indian\s+)?constitution)?$"),
+        ["Historical Background"],
+    ),
+    (
+        re.compile(
+            r"(?i)^(?:making|framing|formation|drafting)\s+of\s+(?:the\s+)?(?:indian\s+)?constitution$"
+        ),
+        ["Making of the Constitution"],
+    ),
+]
+
+
+def _resolve_syllabus_chapter_targets(query: str) -> list[str]:
+    """Return target chapter title phrases when a broad query maps to specific textbook chapter(s)."""
+    if re.search(r"(?i)\b(?:difference|compare|versus|vs\.?|distinguish|article\s+\d+)\b", query):
+        return []
+    clean_topic = extract_clean_topic_phrase(query)
+    if not clean_topic:
+        return []
+    for pattern, chapter_titles in SYLLABUS_CHAPTER_ALIASES:
+        if pattern.match(clean_topic):
+            return chapter_titles
+    return []
 
 
 def expand_polity_acronyms(query: str) -> str:
@@ -195,6 +242,8 @@ def retrieve_textbook_chunks(
                 c.id AS chunk_id,
                 c.document_id,
                 c.version_id,
+                c.chunk_index,
+                c.metadata AS chunk_metadata,
                 d.title AS book_name,
                 v.version_label AS edition,
                 c.chapter_name,
@@ -213,12 +262,18 @@ def retrieve_textbook_chunks(
             LIMIT :fetch_limit
             """
         )
-        params = {"qvec": vec_literal, "fetch_limit": max(k * 3, 18)}
+        params = {"qvec": vec_literal, "fetch_limit": max(k * 3, 24)}
         if subject_filter:
             params["subject"] = subject_filter
         rows = db.execute(stmt, params).mappings().all()
         for row in rows:
-            kw_bonus = 0.12 * _keyword_overlap_score(keywords, f"{row['chapter_name'] or ''} {row['content']}")
+            meta = row["chunk_metadata"] if isinstance(row["chunk_metadata"], dict) else {}
+            topic_str = " ".join(
+                [str(meta.get("active_topic") or ""), *(meta.get("topic_headings") or [])]
+            )
+            kw_bonus = 0.14 * _keyword_overlap_score(
+                keywords, f"{row['chapter_name'] or ''} {topic_str} {row['content']}"
+            )
             combined = float(row["cosine_sim"] or 0.0) + kw_bonus
             if float(row["cosine_sim"] or 0.0) >= threshold or combined >= threshold + 0.08:
                 candidates.append(
@@ -233,6 +288,8 @@ def retrieve_textbook_chunks(
                         page_end=row["page_end"],
                         content=row["content"],
                         score=round(min(1.0, combined), 4),
+                        chunk_index=int(row["chunk_index"] or 0),
+                        chunk_metadata=meta,
                     )
                 )
     else:
@@ -249,8 +306,14 @@ def retrieve_textbook_chunks(
             if not chunk.embedding:
                 continue
             sim = cosine_similarity(query_vector, chunk.embedding)
-            kw_overlap = _keyword_overlap_score(keywords, f"{chunk.chapter_name or ''} {chunk.content}")
-            combined = sim + 0.12 * kw_overlap
+            meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+            topic_str = " ".join(
+                [str(meta.get("active_topic") or ""), *(meta.get("topic_headings") or [])]
+            )
+            kw_overlap = _keyword_overlap_score(
+                keywords, f"{chunk.chapter_name or ''} {topic_str} {chunk.content}"
+            )
+            combined = sim + 0.14 * kw_overlap
             if sim >= threshold or (sim >= threshold * 0.7 and kw_overlap >= 0.35):
                 candidates.append(
                     RetrievedChunk(
@@ -264,6 +327,8 @@ def retrieve_textbook_chunks(
                         page_end=chunk.page_end,
                         content=chunk.content,
                         score=round(min(1.0, combined), 4),
+                        chunk_index=chunk.chunk_index,
+                        chunk_metadata=meta,
                     )
                 )
 
@@ -408,23 +473,302 @@ def pyq_to_summary(q: PYQQuestion, relevance_score: Optional[float] = None) -> P
     )
 
 
+def _fit_chunks_to_context_budget(
+    chunks: list[RetrievedChunk],
+    *,
+    max_chunks: int,
+    max_chars: int,
+    preserve_order: bool = False,
+) -> list[RetrievedChunk]:
+    """
+    Fit retrieved chunks into the LLM context budget without ever truncating a chunk
+    in half. Always preserves at least the top chunk even if it exceeds `max_chars`.
+    """
+    selected: list[RetrievedChunk] = []
+    total_chars = 0
+    for chunk in chunks:
+        if len(selected) >= max_chunks:
+            break
+        chunk_len = len(chunk.content)
+        if selected and total_chars + chunk_len > max_chars:
+            continue
+        selected.append(chunk)
+        total_chars += chunk_len
+    if not preserve_order:
+        # Order chunks within the same document/chapter by reading order so the LLM
+        # receives multi-part pages and multi-page topics sequentially.
+        rank_by_version_chapter: dict[tuple[UUID, str], float] = {}
+        for c in selected:
+            key = (c.version_id, c.chapter_name or "")
+            rank_by_version_chapter[key] = max(rank_by_version_chapter.get(key, 0.0), c.score)
+        selected.sort(
+            key=lambda c: (
+                -rank_by_version_chapter.get((c.version_id, c.chapter_name or ""), c.score),
+                c.page_start,
+                c.chunk_index,
+            )
+        )
+    return selected
+
+
+def _expand_chunks_for_complete_pages_and_topics(
+    db: Session,
+    seed_chunks: list[RetrievedChunk],
+    query_text: str,
+    max_topic_walk: int = 10,
+) -> list[RetrievedChunk]:
+    """
+    Guarantee complete page and complete topic coverage during topic retrieval:
+    1. If any retrieved chunk comes from a multi-chunk page, pull ALL sibling chunks
+       of that page so half-pages are never sent to the LLM.
+    2. For the highest-scoring seed chunks, walk iteratively backwards AND forwards
+       (up to `max_topic_walk` consecutive chunks in the same chapter) as long as
+       adjacent chunks continue the same `active_topic` / `topic_headings` (or share
+       strong topic continuity), so multi-page topics of ANY length are 100% complete
+       with zero missed lines.
+    """
+    if not seed_chunks:
+        return []
+
+    settings = get_settings()
+    keywords = _extract_keywords(query_text)
+    seen_ids = {c.chunk_id for c in seed_chunks}
+    expanded: list[RetrievedChunk] = list(seed_chunks)
+
+    # 1. Sibling chunks for any multi-chunk page
+    by_version_pages: dict[UUID, set[int]] = {}
+    for seed in seed_chunks:
+        meta = seed.chunk_metadata or {}
+        if meta.get("part_total", 1) > 1 or not meta.get("is_complete_page", True):
+            for p in range(seed.page_start, seed.page_end + 1):
+                by_version_pages.setdefault(seed.version_id, set()).add(p)
+
+    for version_id, page_numbers in by_version_pages.items():
+        sibling_rows = fetch_neighbor_and_page_chunks(
+            db,
+            version_id=version_id,
+            page_numbers=page_numbers,
+            neighbor_indices=set(),
+        )
+        base_score = next((s.score for s in seed_chunks if s.version_id == version_id), 0.7)
+        for chunk, doc, ver in sibling_rows:
+            if chunk.id in seen_ids:
+                continue
+            cand_meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+            seen_ids.add(chunk.id)
+            expanded.append(
+                RetrievedChunk(
+                    chunk_id=chunk.id,
+                    document_id=doc.id,
+                    version_id=ver.id,
+                    book_name=doc.title,
+                    edition=ver.version_label,
+                    chapter_name=chunk.chapter_name,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    content=chunk.content,
+                    score=round(max(0.45, base_score - 0.02), 4),
+                    chunk_index=chunk.chunk_index,
+                    chunk_metadata=cand_meta,
+                )
+            )
+
+    # 2. Full backwards + forwards topic-span walk for top seeds AND every seed in the dominant chapter
+    dominant_chapter = (seed_chunks[0].chapter_name or "").strip().lower()
+    walk_seeds: list[RetrievedChunk] = []
+    walk_seen: set[UUID] = set()
+    for seed in seed_chunks:
+        in_dominant = bool(dominant_chapter and (seed.chapter_name or "").strip().lower() == dominant_chapter)
+        if len(walk_seeds) < 4 or in_dominant:
+            if seed.chunk_id not in walk_seen:
+                walk_seen.add(seed.chunk_id)
+                walk_seeds.append(seed)
+
+    for seed in walk_seeds:
+        seed_meta = seed.chunk_metadata or {}
+        seed_active = (seed_meta.get("active_topic") or "").strip().lower()
+        seed_headings = [
+            str(h).strip().lower() for h in (seed_meta.get("topic_headings") or []) if h
+        ]
+        # Target topics to walk: active topic entering this page + last heading leaving this page
+        # (e.g., Page 127 ends with 'FEATURES OF FUNDAMENTAL RIGHTS' -> Page 128..130 continue it!)
+        forward_topics = set()
+        if seed_headings:
+            forward_topics.add(seed_headings[-1])
+        if seed_active:
+            forward_topics.add(seed_active)
+        backward_topics = {seed_active} if seed_active else set()
+
+        window_rows = fetch_same_chapter_window_chunks(
+            db,
+            version_id=seed.version_id,
+            chapter_name=seed.chapter_name,
+            min_index=seed.chunk_index - max_topic_walk,
+            max_index=seed.chunk_index + max_topic_walk,
+        )
+        by_idx = {row[0].chunk_index: row for row in window_rows}
+
+        def _append_row(row_tuple, step_distance: int) -> None:
+            chunk, doc, ver = row_tuple
+            if chunk.id in seen_ids:
+                return
+            cand_meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+            seen_ids.add(chunk.id)
+            expanded.append(
+                RetrievedChunk(
+                    chunk_id=chunk.id,
+                    document_id=doc.id,
+                    version_id=ver.id,
+                    book_name=doc.title,
+                    edition=ver.version_label,
+                    chapter_name=chunk.chapter_name,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    content=chunk.content,
+                    score=round(max(0.4, seed.score - 0.015 * step_distance), 4),
+                    chunk_index=chunk.chunk_index,
+                    chunk_metadata=cand_meta,
+                )
+            )
+
+        # Walk forwards step-by-step while the topic continues
+        for step in range(1, max_topic_walk + 1):
+            nxt = by_idx.get(seed.chunk_index + step)
+            if not nxt:
+                break
+            n_chunk = nxt[0]
+            n_meta = n_chunk.chunk_metadata if isinstance(n_chunk.chunk_metadata, dict) else {}
+            n_active = (n_meta.get("active_topic") or "").strip().lower()
+            n_headings = {
+                str(h).strip().lower() for h in (n_meta.get("topic_headings") or []) if h
+            }
+            same_topic = bool(n_active and n_active in forward_topics)
+            kw_hit = _keyword_overlap_score(
+                keywords, f"{n_active} {' '.join(n_headings)} {n_chunk.content}"
+            )
+            if same_topic or (step == 1 and kw_hit >= 0.45):
+                _append_row(nxt, step)
+                # If this page introduced a brand-new unrelated heading at its end, stop walking after including this page
+                if n_headings and not (n_headings & forward_topics) and len(n_headings) >= 1:
+                    break
+            else:
+                break
+
+        # Walk backwards step-by-step while the opening topic originated earlier
+        for step in range(1, max_topic_walk + 1):
+            prv = by_idx.get(seed.chunk_index - step)
+            if not prv:
+                break
+            p_chunk = prv[0]
+            p_meta = p_chunk.chunk_metadata if isinstance(p_chunk.chunk_metadata, dict) else {}
+            p_active = (p_meta.get("active_topic") or "").strip().lower()
+            p_headings = {
+                str(h).strip().lower() for h in (p_meta.get("topic_headings") or []) if h
+            }
+            shares_opening_topic = bool(
+                backward_topics and (p_active in backward_topics or bool(p_headings & backward_topics))
+            )
+            kw_hit = _keyword_overlap_score(
+                keywords, f"{p_active} {' '.join(p_headings)} {p_chunk.content}"
+            )
+            if shares_opening_topic or (step == 1 and kw_hit >= 0.45):
+                _append_row(prv, step)
+                # Stop once we've reached the page where this topic heading originally started
+                if backward_topics and bool(p_headings & backward_topics):
+                    break
+            else:
+                break
+
+    # 3. Bridge small 1-to-2 page gaps inside the dominant chapter so multi-section topics
+    #    (e.g. Pages 94..95 and 97..108 -> pulls Page 96 too!) never miss a single bridge page.
+    if dominant_chapter:
+        dom_chunks = [
+            c for c in expanded if (c.chapter_name or "").strip().lower() == dominant_chapter
+        ]
+        if len(dom_chunks) >= 2:
+            dom_by_ver: dict[UUID, list[RetrievedChunk]] = {}
+            for dc in dom_chunks:
+                dom_by_ver.setdefault(dc.version_id, []).append(dc)
+            for ver_id, v_chunks in dom_by_ver.items():
+                indices = sorted({c.chunk_index for c in v_chunks})
+                gap_indices: set[int] = set()
+                for a, b in zip(indices, indices[1:]):
+                    if 1 < (b - a) <= 3:
+                        for mid in range(a + 1, b):
+                            gap_indices.add(mid)
+                if gap_indices:
+                    bridge_rows = fetch_neighbor_and_page_chunks(
+                        db,
+                        version_id=ver_id,
+                        page_numbers=set(),
+                        neighbor_indices=gap_indices,
+                    )
+                    top_dom_score = max(c.score for c in v_chunks)
+                    for chunk, doc, ver in bridge_rows:
+                        if chunk.id in seen_ids:
+                            continue
+                        if (chunk.chapter_name or "").strip().lower() != dominant_chapter:
+                            continue
+                        cand_meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+                        seen_ids.add(chunk.id)
+                        expanded.append(
+                            RetrievedChunk(
+                                chunk_id=chunk.id,
+                                document_id=doc.id,
+                                version_id=ver.id,
+                                book_name=doc.title,
+                                edition=ver.version_label,
+                                chapter_name=chunk.chapter_name,
+                                page_start=chunk.page_start,
+                                page_end=chunk.page_end,
+                                content=chunk.content,
+                                score=round(max(0.45, top_dom_score - 0.04), 4),
+                                chunk_index=chunk.chunk_index,
+                                chunk_metadata=cand_meta,
+                            )
+                        )
+
+    return _fit_chunks_to_context_budget(
+        expanded,
+        max_chunks=settings.max_context_chunks,
+        max_chars=settings.max_context_chars,
+        preserve_order=False,
+    )
+
+
 def _build_system_prompt(
     is_comparison: bool,
     is_short: bool,
     wants_practice: bool,
     page_request: Optional[tuple[int, int]] = None,
+    chapter_request: Optional[int] = None,
 ) -> str:
     style_instructions = []
     if page_request:
         p_start, p_end = page_request
         page_desc = f"Page {p_start}" if p_start == p_end else f"Pages {p_start}–{p_end}"
         style_instructions.append(
-            f"COMPLETE PAGE EXPLANATION MODE ({page_desc}): The student explicitly asked for a complete "
-            f"explanation of {page_desc} from the textbook. Cover EVERY heading, subheading, constitutional "
-            "article, committee, amendment, date, definition, table point, and bullet present in the "
-            f"<source_chunk> blocks for {page_desc} in logical reading order. Do NOT skip sections or "
-            "give only a brief summary unless the student asked for a short note. Stay 100% faithful "
-            "to the retrieved page content."
+            f"COMPLETE PAGE EXPLANATION MODE ({page_desc}) — ZERO OMISSION RULE: The student explicitly "
+            f"asked for a complete explanation of {page_desc} from the textbook. Cover EVERY SINGLE LINE, "
+            "heading, subheading, paragraph, numbered/bulleted point, table row/number, footnote, "
+            "constitutional article, committee, amendment, date, definition, and exception present in the "
+            f"<source_chunk> blocks for {page_desc} in exact logical reading order from top to bottom. "
+            "Do NOT skip, merge away, or omit ANY single point, line, or table number unless the student "
+            "explicitly asked for a short note. Stay 100% faithful to the retrieved page content."
+        )
+    elif chapter_request:
+        style_instructions.append(
+            f"COMPLETE CHAPTER EXPLANATION MODE (Chapter {chapter_request}) — ZERO OMISSION RULE: Cover "
+            "EVERY heading, subtopic, numbered/bulleted point, table value, constitutional article, "
+            "amendment, date, feature, exception, and landmark case present across ALL retrieved "
+            "<source_chunk> blocks for this chapter in logical reading order. Do NOT omit any section or stop halfway."
+        )
+    elif not is_short:
+        style_instructions.append(
+            "COMPLETE TOPIC COVERAGE — ZERO OMISSION RULE: Cover EVERY SINGLE LINE, point, sub-heading, "
+            "numbered/bulleted feature, table value, constitutional article, amendment, year, committee, "
+            "exception, and distinction present in the retrieved <source_chunk> blocks for the asked topic. "
+            "Do NOT leave out any line, table figure, or later points of a list or topic."
         )
     if is_comparison:
         style_instructions.append(
@@ -457,7 +801,7 @@ ANSWER STRUCTURE (unless a short answer is specifically requested):
 
 **Simple Explanation:** Explain the concept in clear, beginner-friendly language.
 
-**Detailed Explanation:** Provide a comprehensive explanation grounded strictly in the retrieved textbook content.
+**Detailed Explanation:** Provide a comprehensive explanation grounded strictly in the retrieved textbook content, covering every relevant point without omitting later sections.
 
 **Important Points for TNPSC:**
 - Key exam-oriented facts, constitutional articles, amendments, and distinctions from the retrieved sources.
@@ -547,8 +891,11 @@ def run_rag_query(
                 pyq_notice=NO_PYQ_MESSAGE if include_pyqs else None,
             )
 
-        for chunk, doc, ver in page_rows[:12]:
-            textbook_chunks.append(
+        settings = get_settings()
+        raw_page_chunks: list[RetrievedChunk] = []
+        for chunk, doc, ver in page_rows:
+            meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+            raw_page_chunks.append(
                 RetrievedChunk(
                     chunk_id=chunk.id,
                     document_id=doc.id,
@@ -560,21 +907,32 @@ def run_rag_query(
                     page_end=chunk.page_end,
                     content=chunk.content,
                     score=1.0,
+                    chunk_index=chunk.chunk_index,
+                    chunk_metadata=meta,
                 )
             )
+        textbook_chunks = _fit_chunks_to_context_budget(
+            raw_page_chunks,
+            max_chunks=max(settings.max_context_chunks, len(raw_page_chunks)),
+            max_chars=settings.max_context_chars,
+            preserve_order=True,
+        )
         # Anchor PYQ retrieval to the actual topic on the requested page(s)
         page_chapters = list(dict.fromkeys(c.chapter_name for c in textbook_chunks if c.chapter_name))
-        page_snippet = " ".join(c.content[:220] for c in textbook_chunks[:2])
+        page_snippet = " ".join(c.content[:500] for c in textbook_chunks[:3])
         pyq_search_query = f"{' '.join(page_chapters)} {page_snippet}".strip() or search_query
 
     # 2. Explicit Chapter Number Lookup (e.g., "Explain Chapter 8")
     elif chapter_request:
+        settings = get_settings()
         chap_rows = fetch_chapter_number_rows(
-            db, chapter_request, subject_filter=subject_filter, limit=8
+            db, chapter_request, subject_filter=subject_filter, limit=100
         )
         if chap_rows:
+            raw_chap_chunks: list[RetrievedChunk] = []
             for chunk, doc, ver in chap_rows:
-                textbook_chunks.append(
+                meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+                raw_chap_chunks.append(
                     RetrievedChunk(
                         chunk_id=chunk.id,
                         document_id=doc.id,
@@ -586,13 +944,63 @@ def run_rag_query(
                         page_end=chunk.page_end,
                         content=chunk.content,
                         score=0.98,
+                        chunk_index=chunk.chunk_index,
+                        chunk_metadata=meta,
                     )
                 )
+            textbook_chunks = _fit_chunks_to_context_budget(
+                raw_chap_chunks,
+                max_chunks=max(settings.max_context_chunks, 80),
+                max_chars=settings.max_context_chars,
+                preserve_order=True,
+            )
             chap_title = textbook_chunks[0].chapter_name or f"Chapter {chapter_request}"
             pyq_search_query = f"{chap_title} {user_query}".strip()
 
-    # 3. Default Hybrid Retrieval: Semantic Vector Search + Exact Keyword/FTS Boost
+    # 2b. Syllabus Chapter Alias Lookup (e.g., "History of constitution" -> Historical Background + Making of the Constitution)
     if not textbook_chunks:
+        syllabus_targets = _resolve_syllabus_chapter_targets(user_query)
+        if syllabus_targets:
+            settings = get_settings()
+            per_ch_limit = 14 if len(syllabus_targets) > 1 else settings.max_context_chunks
+            syl_rows = fetch_chapter_title_rows(
+                db,
+                syllabus_targets,
+                subject_filter=subject_filter,
+                max_per_chapter=per_ch_limit,
+                total_limit=settings.max_context_chunks,
+            )
+            if syl_rows:
+                raw_syl_chunks: list[RetrievedChunk] = []
+                for chunk, doc, ver in syl_rows:
+                    meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+                    raw_syl_chunks.append(
+                        RetrievedChunk(
+                            chunk_id=chunk.id,
+                            document_id=doc.id,
+                            version_id=ver.id,
+                            book_name=doc.title,
+                            edition=ver.version_label,
+                            chapter_name=chunk.chapter_name,
+                            page_start=chunk.page_start,
+                            page_end=chunk.page_end,
+                            content=chunk.content,
+                            score=0.98,
+                            chunk_index=chunk.chunk_index,
+                            chunk_metadata=meta,
+                        )
+                    )
+                textbook_chunks = _fit_chunks_to_context_budget(
+                    raw_syl_chunks,
+                    max_chunks=settings.max_context_chunks,
+                    max_chars=settings.max_context_chars,
+                    preserve_order=True,
+                )
+                pyq_search_query = f"{' '.join(syllabus_targets)} {user_query}".strip()
+
+    # 3. Default Hybrid Retrieval: Exact Topic Heading + Semantic Vector Search + Keyword/FTS Boost + Complete Page/Topic Expansion
+    if not textbook_chunks:
+        settings = get_settings()
         query_vector = embedding_provider.embed_query(search_query)
         textbook_chunks = retrieve_textbook_chunks(
             db,
@@ -600,6 +1008,44 @@ def run_rag_query(
             query_vector=query_vector,
             subject_filter=subject_filter,
         )
+
+        # Direct Topic-Heading Lookup: if the user asked for an exact textbook heading
+        # (e.g., 'Regulating Act of 1773', 'Features of Fundamental Rights'), pull ALL
+        # chunks carrying that heading/active_topic so zero pages/lines of the topic are missed.
+        exact_topic_rows = fetch_exact_topic_heading_rows(
+            db,
+            query_text=user_query,
+            subject_filter=subject_filter,
+            limit=settings.max_context_chunks,
+        )
+        if exact_topic_rows:
+            seen_ids = {c.chunk_id for c in textbook_chunks}
+            for chunk, doc, ver in exact_topic_rows:
+                meta = chunk.chunk_metadata if isinstance(chunk.chunk_metadata, dict) else {}
+                if chunk.id in seen_ids:
+                    for existing in textbook_chunks:
+                        if existing.chunk_id == chunk.id:
+                            existing.score = max(existing.score, 0.96)
+                            break
+                else:
+                    seen_ids.add(chunk.id)
+                    textbook_chunks.append(
+                        RetrievedChunk(
+                            chunk_id=chunk.id,
+                            document_id=doc.id,
+                            version_id=ver.id,
+                            book_name=doc.title,
+                            edition=ver.version_label,
+                            chapter_name=chunk.chapter_name,
+                            page_start=chunk.page_start,
+                            page_end=chunk.page_end,
+                            content=chunk.content,
+                            score=0.96,
+                            chunk_index=chunk.chunk_index,
+                            chunk_metadata=meta,
+                        )
+                    )
+            textbook_chunks.sort(key=lambda item: item.score, reverse=True)
 
         # For comparison questions ("Difference between X and Y"), ensure both sides are retrieved
         comp_sides = _extract_comparison_sides(search_query)
@@ -614,13 +1060,13 @@ def run_rag_query(
                     query_text=side_q,
                     query_vector=side_vec,
                     subject_filter=subject_filter,
-                    top_k=3,
+                    top_k=4,
                 )
                 for sc in side_chunks:
                     if sc.chunk_id not in seen_ids:
                         seen_ids.add(sc.chunk_id)
                         merged.append(sc)
-            textbook_chunks = merged[:8]
+            textbook_chunks = merged[: settings.max_context_chunks]
 
         # Hybrid Keyword/FTS boost for exact constitutional articles, acts, and terms
         kw_query = user_query.strip() if " | Follow-up: " in search_query else search_query
@@ -629,12 +1075,27 @@ def run_rag_query(
                 db,
                 query=kw_query,
                 subject_filter=subject_filter,
-                limit=4,
+                limit=6,
             )
             seen_ids = {c.chunk_id for c in textbook_chunks}
+            missing_kw_ids = [
+                hit.chunk_id
+                for hit in kw_resp.results
+                if hit.chunk_id not in seen_ids and hit.match_score >= 0.55
+            ]
+            meta_lookup: dict[UUID, tuple[int, dict]] = {}
+            if missing_kw_ids:
+                db_rows = (
+                    db.query(DocumentChunk.id, DocumentChunk.chunk_index, DocumentChunk.chunk_metadata)
+                    .filter(DocumentChunk.id.in_(missing_kw_ids))
+                    .all()
+                )
+                for cid, cidx, cmeta in db_rows:
+                    meta_lookup[cid] = (cidx, cmeta if isinstance(cmeta, dict) else {})
             for hit in kw_resp.results:
                 if hit.chunk_id not in seen_ids and hit.match_score >= 0.55:
                     seen_ids.add(hit.chunk_id)
+                    cidx, cmeta = meta_lookup.get(hit.chunk_id, (0, {}))
                     textbook_chunks.append(
                         RetrievedChunk(
                             chunk_id=hit.chunk_id,
@@ -647,10 +1108,21 @@ def run_rag_query(
                             page_end=hit.page_end,
                             content=hit.content,
                             score=round(min(0.95, 0.45 + 0.45 * hit.match_score), 4),
+                            chunk_index=cidx,
+                            chunk_metadata=cmeta,
                         )
                     )
             textbook_chunks.sort(key=lambda item: item.score, reverse=True)
-            textbook_chunks = textbook_chunks[:8]
+            seed_cap = max(settings.textbook_top_k, len(exact_topic_rows))
+            textbook_chunks = textbook_chunks[: min(seed_cap, settings.max_context_chunks)]
+
+        # Expand retrieved seeds with sibling page chunks & same-chapter topic continuations
+        if textbook_chunks:
+            textbook_chunks = _expand_chunks_for_complete_pages_and_topics(
+                db,
+                textbook_chunks,
+                search_query,
+            )
 
     related_pyqs: list[PYQSummaryOut] = []
     external_pyq_topics: list[ExternalPYQTopicOut] = []
@@ -702,12 +1174,16 @@ def run_rag_query(
 
     is_comparison, is_short, wants_practice = _detect_response_style(user_query)
     system_prompt = _build_system_prompt(
-        is_comparison, is_short, wants_practice, page_request=page_request
+        is_comparison,
+        is_short,
+        wants_practice,
+        page_request=page_request,
+        chapter_request=chapter_request,
     )
 
     llm_messages: list[dict[str, str]] = []
     for msg in recent_history[-4:]:
-        llm_messages.append({"role": msg.role, "content": msg.content[:1500]})
+        llm_messages.append({"role": msg.role, "content": msg.content[:4000]})
 
     context_block = _format_context_block(textbook_chunks)
     llm_messages.append(

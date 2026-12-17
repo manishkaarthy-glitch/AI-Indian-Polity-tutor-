@@ -64,10 +64,21 @@ def process_document_version(db: Session, version: DocumentVersion) -> DocumentV
             )
 
         embedding_provider = get_embedding_provider()
-        texts_to_embed = [
-            f"{f'Chapter: {c.chapter_name}. ' if c.chapter_name else ''}{c.content}"
-            for c in chunks
-        ]
+        texts_to_embed = []
+        for c in chunks:
+            prefix_parts: list[str] = []
+            if c.chapter_name:
+                prefix_parts.append(f"Chapter: {c.chapter_name}.")
+            if c.active_topic and c.active_topic != c.chapter_name:
+                prefix_parts.append(f"Topic: {c.active_topic}.")
+            if c.topic_headings:
+                extra_topics = [
+                    h for h in c.topic_headings if h != c.chapter_name and h != c.active_topic
+                ]
+                if extra_topics:
+                    prefix_parts.append(f"Topics: {', '.join(extra_topics[:6])}.")
+            prefix = f"{' '.join(prefix_parts)} " if prefix_parts else ""
+            texts_to_embed.append(f"{prefix}{c.content}")
         embeddings = embedding_provider.embed_texts(texts_to_embed, task_type="RETRIEVAL_DOCUMENT")
 
         if len(embeddings) != len(chunks):
@@ -94,6 +105,12 @@ def process_document_version(db: Session, version: DocumentVersion) -> DocumentV
                     chunk_metadata={
                         "edition": version.version_label,
                         "file_name": version.file_name,
+                        "active_topic": chunk.active_topic,
+                        "topic_headings": chunk.topic_headings,
+                        "is_complete_page": chunk.is_complete_page,
+                        "part_index": chunk.part_index,
+                        "part_total": chunk.part_total,
+                        "chunk_strategy": "page_topic_complete",
                     },
                 )
                 for chunk, vector in zip(
