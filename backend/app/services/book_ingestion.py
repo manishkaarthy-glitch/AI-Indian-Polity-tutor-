@@ -10,7 +10,11 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.models import Document, DocumentChunk, DocumentVersion, User
 from app.providers.factory import get_embedding_provider
-from app.services.chunker import chunk_extracted_pages
+from app.services.chunker import (
+    build_contextual_chunk_text,
+    build_contextual_header,
+    chunk_extracted_pages,
+)
 from app.services.pdf_extractor import compute_sha256, extract_pdf_pages, validate_pdf_bytes
 
 logger = get_logger(__name__)
@@ -63,22 +67,33 @@ def process_document_version(db: Session, version: DocumentVersion) -> DocumentV
                 "No extractable text found in PDF. If this is a scanned PDF, OCR it before uploading."
             )
 
+        doc_row = db.query(Document).filter(Document.id == version.document_id).first()
+        book_title = doc_row.title if doc_row else None
+
         embedding_provider = get_embedding_provider()
-        texts_to_embed = []
+        contextual_headers: list[str] = []
+        texts_to_embed: list[str] = []
         for c in chunks:
-            prefix_parts: list[str] = []
-            if c.chapter_name:
-                prefix_parts.append(f"Chapter: {c.chapter_name}.")
-            if c.active_topic and c.active_topic != c.chapter_name:
-                prefix_parts.append(f"Topic: {c.active_topic}.")
-            if c.topic_headings:
-                extra_topics = [
-                    h for h in c.topic_headings if h != c.chapter_name and h != c.active_topic
-                ]
-                if extra_topics:
-                    prefix_parts.append(f"Topics: {', '.join(extra_topics[:6])}.")
-            prefix = f"{' '.join(prefix_parts)} " if prefix_parts else ""
-            texts_to_embed.append(f"{prefix}{c.content}")
+            header = build_contextual_header(
+                book_title=book_title,
+                chapter_name=c.chapter_name,
+                active_topic=c.active_topic,
+                topic_headings=c.topic_headings,
+                page_start=c.page_start,
+                page_end=c.page_end,
+            )
+            contextual_headers.append(header)
+            texts_to_embed.append(
+                build_contextual_chunk_text(
+                    c.content,
+                    book_title=book_title,
+                    chapter_name=c.chapter_name,
+                    active_topic=c.active_topic,
+                    topic_headings=c.topic_headings,
+                    page_start=c.page_start,
+                    page_end=c.page_end,
+                )
+            )
         embeddings = embedding_provider.embed_texts(texts_to_embed, task_type="RETRIEVAL_DOCUMENT")
 
         if len(embeddings) != len(chunks):
@@ -110,12 +125,14 @@ def process_document_version(db: Session, version: DocumentVersion) -> DocumentV
                         "is_complete_page": chunk.is_complete_page,
                         "part_index": chunk.part_index,
                         "part_total": chunk.part_total,
-                        "chunk_strategy": "page_topic_complete",
+                        "contextual_header": header,
+                        "chunk_strategy": "contextual_page_topic_complete",
                     },
                 )
-                for chunk, vector in zip(
+                for chunk, vector, header in zip(
                     chunks[start : start + db_batch_size],
                     embeddings[start : start + db_batch_size],
+                    contextual_headers[start : start + db_batch_size],
                 )
             ]
             db.bulk_save_objects(batch_rows)

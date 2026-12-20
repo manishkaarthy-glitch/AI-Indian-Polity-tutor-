@@ -26,6 +26,59 @@ def estimate_token_count(text: str) -> int:
     return max(1, round(words * 1.3))
 
 
+def build_contextual_header(
+    *,
+    book_title: Optional[str] = None,
+    chapter_name: Optional[str] = None,
+    active_topic: Optional[str] = None,
+    topic_headings: Optional[list[str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+) -> str:
+    """Build a compact hierarchical context header for contextual chunking & reranking."""
+    parts: list[str] = []
+    if book_title:
+        parts.append(f"Book: {book_title}")
+    if chapter_name:
+        parts.append(f"Chapter: {chapter_name}")
+    if active_topic and active_topic != chapter_name:
+        parts.append(f"Topic: {active_topic}")
+    if topic_headings:
+        extra_topics = [
+            h for h in topic_headings if h and h != chapter_name and h != active_topic
+        ]
+        if extra_topics:
+            parts.append(f"Subtopics: {', '.join(extra_topics[:6])}")
+    if page_start is not None:
+        if page_end is not None and page_end != page_start:
+            parts.append(f"Pages: {page_start}-{page_end}")
+        else:
+            parts.append(f"Page: {page_start}")
+    return f"[{' | '.join(parts)}]" if parts else ""
+
+
+def build_contextual_chunk_text(
+    content: str,
+    *,
+    book_title: Optional[str] = None,
+    chapter_name: Optional[str] = None,
+    active_topic: Optional[str] = None,
+    topic_headings: Optional[list[str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+) -> str:
+    """Prepend the hierarchical contextual header to chunk content for embedding/reranking."""
+    header = build_contextual_header(
+        book_title=book_title,
+        chapter_name=chapter_name,
+        active_topic=active_topic,
+        topic_headings=topic_headings,
+        page_start=page_start,
+        page_end=page_end,
+    )
+    return f"{header}\n{content}" if header else content
+
+
 def _trim_overlap_cleanly(text: str, max_chars: int) -> str:
     """
     Extract up to `max_chars` from the end of `text` without ever slicing mid-word

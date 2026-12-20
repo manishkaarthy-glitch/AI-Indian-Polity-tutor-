@@ -366,9 +366,25 @@ def _rerank_candidates(query_text: str, candidates: list[RetrievedChunk]) -> lis
         _CROSS_ENCODER_UNAVAILABLE = True
         return candidates
 
+    from app.services.chunker import build_contextual_chunk_text
+
     top_pool = candidates[:25]
     rest = candidates[25:]
-    pairs = [(query_text, c.content[:1200]) for c in top_pool]
+    pairs = [
+        (
+            query_text,
+            build_contextual_chunk_text(
+                c.content[:1200],
+                book_title=c.book_name,
+                chapter_name=c.chapter_name,
+                active_topic=(c.chunk_metadata or {}).get("active_topic"),
+                topic_headings=(c.chunk_metadata or {}).get("topic_headings"),
+                page_start=c.page_start,
+                page_end=c.page_end,
+            ),
+        )
+        for c in top_pool
+    ]
     try:
         raw_scores = _CROSS_ENCODER_MODEL.predict(pairs)
         for chunk, raw_score in zip(top_pool, raw_scores):
