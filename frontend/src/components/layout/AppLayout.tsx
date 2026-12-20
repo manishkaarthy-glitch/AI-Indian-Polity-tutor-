@@ -18,6 +18,8 @@ import {
   X,
 } from "lucide-react";
 
+import { InstallAppButton } from "./InstallAppButton";
+
 interface AppLayoutProps {
   children: React.ReactNode;
   hideSearch?: boolean;
@@ -222,6 +224,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+            <InstallAppButton />
             {customHeaderRight}
             <Link
               to="/practice"

@@ -1,0 +1,42 @@
+{
+  "id": "/",
+  "name": "Polity AI Tutor",
+  "short_name": "Polity AI Tutor",
+  "description": "Your Personal AI Guide to the Indian Constitution, Governance & Exam Prep",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0A0F29",
+  "background_color": "#0A0F29",
+  "categories": ["education", "books", "reference"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/icons/pwa-banner.jpg",
+      "sizes": "1024x576",
+      "type": "image/jpeg",
+      "form_factor": "wide",
+      "label": "Polity AI Tutor — Indian Constitution & Governance"
+    }
+  ]
+}
