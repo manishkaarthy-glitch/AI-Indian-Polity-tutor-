@@ -195,24 +195,118 @@ def _extract_comparison_sides(query: str) -> Optional[tuple[str, str]]:
     return None
 
 
+_STYLE_FOLLOWUP_PATTERNS = (
+    "in detail",
+    "more detail",
+    "simple version",
+    "simpler",
+    "explain simply",
+    "simply",
+    "easy to understand",
+    "easy language",
+    "beginner",
+    "layman",
+    "step by step",
+    "elaborate",
+    "break it down",
+    "explain again",
+    "more clearly",
+    "with examples",
+    "give examples",
+    "summarize",
+    "short note",
+    "bullet points",
+    "key points",
+    "more points",
+    "tell me more",
+    "continue",
+)
+
+_STANDALONE_ENTITY_RE = re.compile(
+    r"\b("
+    r"articles?\s*\d+|first\s+\d+\s+articles?|articles?\s+1\s*(?:to|-)\s*\d+|"
+    r"part\s+[ivx]+|schedule\s*\d+|amendment\s*\d+|\d+(?:st|nd|rd|th)\s+amendment|"
+    r"chapter\s*\d+|page\s*\d+|"
+    r"preamble|fundamental\s+rights?|fundamental\s+duties|directive\s+principles|dpsp|"
+    r"president|prime\s+minister|governor|chief\s+minister|parliament|lok\s+sabha|rajya\s+sabha|"
+    r"supreme\s+court|high\s+court|election\s+commission|cag|upsc|finance\s+commission|"
+    r"panchayati\s+raj|municipalit|citizenship|emergency|federalism|reorganisation|reorganization|"
+    r"writ|habeas\s+corpus|mandamus|certiorari|quo\s+warranto|prohibition|"
+    r"anti-?defection|judicial\s+review|basic\s+structure|constituent\s+assembly|"
+    r"regulating\s+act|charter\s+act|government\s+of\s+india\s+act"
+    r")\b",
+    re.I,
+)
+
+_PRONOUN_FOLLOWUP_RE = re.compile(
+    r"\b(it|its|they|them|their|this|that|these|those|above|same|previous|earlier|the\s+concepts?)\b",
+    re.I,
+)
+
+
+def classify_followup_intent(user_query: str, history: list[ChatMessage]) -> str:
+    """
+    Classify how a user query relates to conversation history:
+      - 'style_elaboration': asks to re-explain/simplify/elaborate the previous topic
+      - 'contextual_followup': depends on prior turn via pronouns/implicit reference
+      - 'standalone_new_topic': asks about a new explicit Polity topic/articles
+    """
+    if not history:
+        return "standalone_new_topic"
+
+    stripped = expand_polity_acronyms(user_query.strip())
+    lowered = stripped.lower()
+    has_new_entity = bool(_STANDALONE_ENTITY_RE.search(stripped))
+    has_pronoun = bool(_PRONOUN_FOLLOWUP_RE.search(lowered))
+    has_style_phrase = any(phrase in lowered for phrase in _STYLE_FOLLOWUP_PATTERNS)
+
+    # e.g. "explain the concepts in detail and in a more simple version"
+    if has_style_phrase and not has_new_entity:
+        return "style_elaboration"
+
+    # e.g. "list the first 20 articles" or "what is Article 32?"
+    if has_new_entity and not has_pronoun:
+        return "standalone_new_topic"
+
+    # e.g. "what are its exceptions?" or short dependent follow-up without a new entity
+    if has_pronoun or (len(stripped.split()) <= 5 and not has_new_entity):
+        return "contextual_followup"
+
+    return "standalone_new_topic"
+
+
+def _find_last_substantive_user_query(history: list[ChatMessage]) -> Optional[str]:
+    """Return the most recent user message from history that named an actual topic."""
+    user_msgs = [expand_polity_acronyms(m.content.strip()) for m in history if m.role == "user" and m.content.strip()]
+    for msg in reversed(user_msgs):
+        low = msg.lower()
+        is_pure_style = any(p in low for p in _STYLE_FOLLOWUP_PATTERNS) and not _STANDALONE_ENTITY_RE.search(msg)
+        if not is_pure_style:
+            return msg
+    return user_msgs[-1] if user_msgs else None
+
+
 def build_contextual_search_query(user_query: str, history: list[ChatMessage]) -> str:
     """
-    Preserve conversational context during follow-ups (e.g., 'What are its exceptions?')
-    by anchoring short or pronoun-heavy follow-ups to the previous user question,
-    and expand common Indian Polity acronyms (DPSP, PIL, CAG, etc.).
+    Preserve conversational context during follow-ups while preventing topic pollution
+    when the user switches to a new standalone Polity question (e.g., 'list the first 20 articles').
     """
     stripped = expand_polity_acronyms(user_query.strip())
-    pronoun_followup = bool(
-        re.search(r"\b(it|its|they|them|their|this|that|these|those|above|same)\b", stripped.lower())
-    )
-    if history and (len(stripped.split()) <= 7 or pronoun_followup):
-        recent_user_msgs = [expand_polity_acronyms(m.content) for m in history if m.role == "user"][-2:]
-        if recent_user_msgs:
-            return f"{' | '.join(recent_user_msgs)} | Follow-up: {stripped}"
+    intent = classify_followup_intent(stripped, history)
+
+    if intent == "style_elaboration":
+        anchor = _find_last_substantive_user_query(history)
+        if anchor:
+            return anchor
+    elif intent == "contextual_followup":
+        anchor = _find_last_substantive_user_query(history)
+        if anchor:
+            return f"{anchor} | Follow-up: {stripped}"
+
     return stripped
 
 
-def _detect_response_style(query: str) -> tuple[bool, bool, bool]:
+def _detect_response_style(query: str) -> tuple[bool, bool, bool, bool]:
     lowered = query.lower()
     is_comparison = any(
         kw in lowered for kw in ("difference between", "compare", "comparison", "distinguish", " vs ", "versus")
@@ -223,7 +317,23 @@ def _detect_response_style(query: str) -> tuple[bool, bool, bool]:
     wants_practice = any(
         kw in lowered for kw in ("practice question", "mcq", "quiz me", "mock question", "test me")
     )
-    return is_comparison, is_short, wants_practice
+    wants_simple_detailed = any(
+        kw in lowered
+        for kw in (
+            "simple version",
+            "simpler",
+            "explain simply",
+            "easy to understand",
+            "easy language",
+            "beginner",
+            "layman",
+            "step by step",
+            "in detail",
+            "detailed",
+            "elaborate",
+        )
+    )
+    return is_comparison, is_short, wants_practice, wants_simple_detailed
 
 
 def retrieve_textbook_chunks(
@@ -836,6 +946,7 @@ def _build_system_prompt(
     wants_practice: bool,
     page_request: Optional[tuple[int, int]] = None,
     chapter_request: Optional[int] = None,
+    wants_simple_detailed: bool = False,
 ) -> str:
     style_instructions = []
     if page_request:
@@ -877,6 +988,18 @@ def _build_system_prompt(
             "If generating practice MCQs from the provided textbook excerpts, clearly label them "
             "'AI-Generated Practice Question (Not an Official TNPSC PYQ)' and NEVER invent exam years."
         )
+    if wants_simple_detailed:
+        style_instructions.append(
+            "DETAILED + SIMPLE EXPLANATION MODE: The student asked for a thorough yet very simple explanation. "
+            "Break down EVERY concept, committee, constitutional article, amendment, and rule from the retrieved "
+            "<source_chunk> blocks step-by-step in plain, beginner-friendly language using short sentences and "
+            "clear everyday analogies — without omitting ANY factual details or later points."
+        )
+    style_instructions.append(
+        "CONVERSATIONAL MEMORY: Use the prior conversation turns to understand follow-up requests (such as "
+        "simplifying/elaborating a previous topic or connecting to earlier questions), while keeping all facts "
+        "strictly grounded in the retrieved <source_chunk> blocks."
+    )
     extra_style = "\n".join(style_instructions)
 
     return f"""You are TNPSC Polity AI, an expert Indian Polity tutor for Tamil Nadu Public Service Commission (TNPSC) aspirants.
@@ -940,7 +1063,7 @@ def prepare_rag_context(
         db.query(ChatMessage)
         .filter(ChatMessage.session_id == session.id)
         .order_by(ChatMessage.created_at.desc())
-        .limit(6)
+        .limit(10)
         .all()
     )
     recent_history.reverse()
@@ -1277,17 +1400,18 @@ def prepare_rag_context(
             )
         )
 
-    is_comparison, is_short, wants_practice = _detect_response_style(user_query)
+    is_comparison, is_short, wants_practice, wants_simple_detailed = _detect_response_style(user_query)
     system_prompt = _build_system_prompt(
         is_comparison,
         is_short,
         wants_practice,
         page_request=page_request,
         chapter_request=chapter_request,
+        wants_simple_detailed=wants_simple_detailed,
     )
 
     llm_messages: list[dict[str, str]] = []
-    for msg in recent_history[-4:]:
+    for msg in recent_history[-6:]:
         llm_messages.append({"role": msg.role, "content": msg.content[:4000]})
 
     context_block = _format_context_block(textbook_chunks)

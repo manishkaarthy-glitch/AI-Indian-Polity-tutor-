@@ -57,10 +57,12 @@ def process_document_version(db: Session, version: DocumentVersion) -> DocumentV
         if not pages:
             raise ValueError("PDF contains 0 pages.")
 
+        embedding_provider = get_embedding_provider()
         chunks = chunk_extracted_pages(
             pages,
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
+            embed_fn=lambda texts: embedding_provider.embed_texts(texts, task_type="RETRIEVAL_DOCUMENT"),
         )
         if not chunks:
             raise ValueError(
@@ -70,7 +72,6 @@ def process_document_version(db: Session, version: DocumentVersion) -> DocumentV
         doc_row = db.query(Document).filter(Document.id == version.document_id).first()
         book_title = doc_row.title if doc_row else None
 
-        embedding_provider = get_embedding_provider()
         contextual_headers: list[str] = []
         texts_to_embed: list[str] = []
         for c in chunks:
@@ -126,7 +127,7 @@ def process_document_version(db: Session, version: DocumentVersion) -> DocumentV
                         "part_index": chunk.part_index,
                         "part_total": chunk.part_total,
                         "contextual_header": header,
-                        "chunk_strategy": "contextual_page_topic_complete",
+                        "chunk_strategy": "semantic_contextual_page_topic",
                     },
                 )
                 for chunk, vector, header in zip(

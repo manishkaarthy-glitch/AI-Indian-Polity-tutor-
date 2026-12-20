@@ -1,8 +1,10 @@
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Optional
 
 from app.services.pdf_extractor import ExtractedPage, LIST_ITEM_START_RE
+from app.services.vector_math import cosine_similarity
 
 
 @dataclass
@@ -230,10 +232,53 @@ def _build_overlap_units(units: list[str], chunk_overlap: int) -> tuple[list[str
     return kept, kept_len
 
 
+def semantic_split_paragraphs(
+    paragraphs: list[str],
+    embed_fn: Callable[[list[str]], list[list[float]]],
+    *,
+    max_chars: int = 4500,
+    similarity_threshold: float = 0.62,
+) -> list[list[str]]:
+    """
+    Group consecutive paragraphs into semantically cohesive chunks by measuring
+    adjacent cosine similarity and splitting at semantic topic shifts (valleys).
+    """
+    clean_paras = [p.strip() for p in paragraphs if p and p.strip()]
+    if len(clean_paras) <= 1:
+        return [clean_paras] if clean_paras else []
+
+    try:
+        vectors = embed_fn(clean_paras)
+        if len(vectors) != len(clean_paras):
+            return [clean_paras]
+    except Exception:
+        return [clean_paras]
+
+    groups: list[list[str]] = [[clean_paras[0]]]
+    current_len = len(clean_paras[0])
+
+    for idx in range(1, len(clean_paras)):
+        para = clean_paras[idx]
+        sim = cosine_similarity(vectors[idx - 1], vectors[idx])
+        would_overflow = current_len + len(para) + 2 > max_chars
+        is_semantic_shift = sim < similarity_threshold and current_len >= int(max_chars * 0.25)
+
+        if would_overflow or is_semantic_shift:
+            groups.append([para])
+            current_len = len(para)
+        else:
+            groups[-1].append(para)
+            current_len += len(para) + 2
+
+    return groups
+
+
 def chunk_extracted_pages(
     pages: list[ExtractedPage],
     chunk_size: int = 4500,
     chunk_overlap: int = 300,
+    embed_fn: Optional[Callable[[list[str]], list[list[float]]]] = None,
+    semantic_threshold: float = 0.62,
 ) -> list[TextChunk]:
     """
     Build page-complete, topic-coherent, chapter-aware chunks from extracted PDF pages.
@@ -365,21 +410,42 @@ def chunk_extracted_pages(
                 buffer_headings = [sec_heading] if sec_heading else []
                 continue
 
-            # Otherwise split this oversized section at paragraph / list / sentence boundaries
+            # Otherwise split this oversized section semantically (if embed_fn provided)
+            # or at paragraph / list / sentence boundaries
             if not buffer_topic and sec_topic:
                 buffer_topic = sec_topic
             if sec_heading:
                 buffer_headings.append(sec_heading)
 
-            for para in sec_paras:
-                sub_units = _split_long_paragraph(para, chunk_size)
-                for unit in sub_units:
-                    is_list_cont = bool(LIST_ITEM_START_RE.match(unit))
-                    effective_limit = soft_limit if is_list_cont else chunk_size
-                    if buffer_units and buffer_len + len(unit) + 2 > effective_limit:
-                        flush_page_buffer(keep_overlap=True, next_topic=sec_topic)
-                    buffer_units.append(unit)
-                    buffer_len += len(unit) + 2
+            if embed_fn is not None and len(sec_paras) >= 2:
+                sem_groups = semantic_split_paragraphs(
+                    sec_paras,
+                    embed_fn,
+                    max_chars=chunk_size,
+                    similarity_threshold=semantic_threshold,
+                )
+                for group_idx, group in enumerate(sem_groups):
+                    if group_idx > 0 and buffer_units:
+                        flush_page_buffer(keep_overlap=False, next_topic=sec_topic)
+                    for para in group:
+                        sub_units = _split_long_paragraph(para, chunk_size)
+                        for unit in sub_units:
+                            is_list_cont = bool(LIST_ITEM_START_RE.match(unit))
+                            effective_limit = soft_limit if is_list_cont else chunk_size
+                            if buffer_units and buffer_len + len(unit) + 2 > effective_limit:
+                                flush_page_buffer(keep_overlap=True, next_topic=sec_topic)
+                            buffer_units.append(unit)
+                            buffer_len += len(unit) + 2
+            else:
+                for para in sec_paras:
+                    sub_units = _split_long_paragraph(para, chunk_size)
+                    for unit in sub_units:
+                        is_list_cont = bool(LIST_ITEM_START_RE.match(unit))
+                        effective_limit = soft_limit if is_list_cont else chunk_size
+                        if buffer_units and buffer_len + len(unit) + 2 > effective_limit:
+                            flush_page_buffer(keep_overlap=True, next_topic=sec_topic)
+                        buffer_units.append(unit)
+                        buffer_len += len(unit) + 2
 
         flush_page_buffer(keep_overlap=False)
 
