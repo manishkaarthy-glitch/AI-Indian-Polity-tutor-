@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import get_settings
 from app.core.limiter import limiter
-from app.db.models import ChatMessage, ChatSession, MessageSourceReference, PYQQuestion
+from app.db.models import ChatMessage, ChatSession, MessageFeedback, MessageSourceReference, PYQQuestion
 from app.db.session import get_db
 from app.providers.factory import get_llm_provider
 from app.schemas.chat import (
@@ -18,6 +18,8 @@ from app.schemas.chat import (
     ChatSessionCreate,
     ChatSessionOut,
     ExternalPYQTopicOut,
+    MessageFeedbackOut,
+    MessageFeedbackRequest,
     SourceReferenceOut,
 )
 from app.services.rag_pipeline import (
@@ -76,8 +78,48 @@ def _serialize_message(db: Session, msg: ChatMessage) -> ChatMessageOut:
         external_pyq_topics=ext_topics,
         pyq_notice=payload.get("pyq_notice"),
         is_grounded=payload.get("is_grounded", True),
+        feedback=MessageFeedbackOut.model_validate(msg.feedback) if msg.feedback else None,
         created_at=msg.created_at,
     )
+
+
+@router.post("/messages/{message_id}/feedback", response_model=MessageFeedbackOut)
+def submit_message_feedback(
+    message_id: UUID,
+    payload: MessageFeedbackRequest,
+    db: Session = Depends(get_db),
+):
+    msg = db.query(ChatMessage).filter(ChatMessage.id == message_id).first()
+    if not msg:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found.")
+    if msg.role != "assistant":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Feedback can only be submitted for assistant responses.",
+        )
+
+    cleaned_comment = payload.comment.strip() if payload.comment else None
+    if cleaned_comment == "":
+        cleaned_comment = None
+
+    existing = db.query(MessageFeedback).filter(MessageFeedback.message_id == message_id).first()
+    if existing:
+        existing.rating = payload.rating
+        if payload.comment is not None:
+            existing.comment = cleaned_comment
+        db.commit()
+        db.refresh(existing)
+        return MessageFeedbackOut.model_validate(existing)
+
+    fb = MessageFeedback(
+        message_id=message_id,
+        rating=payload.rating,
+        comment=cleaned_comment,
+    )
+    db.add(fb)
+    db.commit()
+    db.refresh(fb)
+    return MessageFeedbackOut.model_validate(fb)
 
 
 @router.get("/sessions", response_model=list[ChatSessionOut])

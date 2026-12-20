@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
-from app.api import admin_documents, admin_pyqs, auth, chat, practice, search
+from app.api import admin_documents, admin_observability, admin_pyqs, auth, chat, practice, search
 from app.core.config import get_settings
 from app.core.limiter import limiter
 from app.core.logging import get_logger, setup_logging
@@ -72,6 +72,7 @@ def health_check():
 
 app.include_router(auth.router, prefix=settings.api_prefix)
 app.include_router(admin_documents.router, prefix=settings.api_prefix)
+app.include_router(admin_observability.router, prefix=settings.api_prefix)
 app.include_router(admin_pyqs.router, prefix=settings.api_prefix)
 app.include_router(chat.router, prefix=settings.api_prefix)
 app.include_router(practice.router, prefix=settings.api_prefix)

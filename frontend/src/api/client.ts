@@ -303,4 +303,29 @@ export const api = {
     ),
   deletePyqQuestion: (questionId: string) =>
     apiRequest<void>(`/admin/pyqs/questions/${questionId}`, { method: "DELETE" }, true),
+  submitMessageFeedback: (messageId: string, payload: { rating: "up" | "down"; comment?: string }) =>
+    apiRequest<import("../types/api").MessageFeedback>(
+      `/chat/messages/${messageId}/feedback`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  getObservabilitySummary: () =>
+    apiRequest<import("../types/api").ObservabilitySummary>("/admin/observability/summary", {}, true),
+  getObservabilityLogs: (params: {
+    rating_filter?: "all" | "up" | "down" | "with_comments";
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.rating_filter) qs.set("rating_filter", params.rating_filter);
+    if (params.search) qs.set("search", params.search);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<import("../types/api").ObservabilityLogsResponse>(
+      `/admin/observability/logs${suffix}`,
+      {},
+      true
+    );
+  },
 };

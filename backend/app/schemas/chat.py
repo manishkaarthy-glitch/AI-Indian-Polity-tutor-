@@ -75,6 +75,21 @@ class ExternalPYQTopicOut(BaseModel):
     note: str
 
 
+class MessageFeedbackRequest(BaseModel):
+    rating: str = Field(..., pattern="^(up|down)$")
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
+
+class MessageFeedbackOut(BaseModel):
+    message_id: UUID
+    rating: str
+    comment: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class ChatMessageOut(BaseModel):
     id: UUID
     session_id: UUID
@@ -85,6 +100,7 @@ class ChatMessageOut(BaseModel):
     external_pyq_topics: list[ExternalPYQTopicOut] = Field(default_factory=list)
     pyq_notice: Optional[str] = None
     is_grounded: bool = True
+    feedback: Optional[MessageFeedbackOut] = None
     created_at: datetime
 
 

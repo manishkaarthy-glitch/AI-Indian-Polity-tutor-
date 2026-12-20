@@ -9,6 +9,7 @@ import { AdminLoginPage } from "./pages/AdminLoginPage";
 import { ChatPage } from "./pages/ChatPage";
 import { HomePage } from "./pages/HomePage";
 import { MaterialsPage } from "./pages/MaterialsPage";
+import { ObservabilityDashboardPage } from "./pages/ObservabilityDashboardPage";
 import { PerformancePage } from "./pages/PerformancePage";
 import { PracticePage } from "./pages/PracticePage";
 import { SearchPage } from "./pages/SearchPage";
@@ -47,6 +48,14 @@ export const App: React.FC = () => {
             element={
               <ProtectedAdminRoute>
                 <AdminDashboardPage />
+              </ProtectedAdminRoute>
+            }
+          />
+          <Route
+            path="/admin/observability"
+            element={
+              <ProtectedAdminRoute>
+                <ObservabilityDashboardPage />
               </ProtectedAdminRoute>
             }
           />

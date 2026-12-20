@@ -272,16 +272,25 @@ export const AdminDashboardPage: React.FC = () => {
     <AppLayout
       hideSearch
       customHeaderRight={
-        <button
-          type="button"
-          onClick={() => {
-            logout();
-            navigate("/admin/login");
-          }}
-          className="inline-flex h-9 items-center gap-1.5 rounded-full bg-rose-600/80 px-3.5 text-xs font-bold text-white hover:bg-rose-600"
-        >
-          <LogOut className="h-3.5 w-3.5" /> Logout
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigate("/admin/observability")}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-amber-500/20 px-3.5 text-xs font-bold text-amber-300 ring-1 ring-amber-500/40 hover:bg-amber-500/30"
+          >
+            Observability
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              logout();
+              navigate("/admin/login");
+            }}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-rose-600/80 px-3.5 text-xs font-bold text-white hover:bg-rose-600"
+          >
+            <LogOut className="h-3.5 w-3.5" /> Logout
+          </button>
+        </div>
       }
     >
       <div className="mx-auto w-full max-w-7xl px-3 py-5 sm:px-6">

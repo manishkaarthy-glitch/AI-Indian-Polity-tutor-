@@ -18,6 +18,7 @@ import {
 
 import { api, getClientId } from "../api/client";
 import { CitationCard } from "../components/chat/CitationCard";
+import { ResponseFeedbackBar } from "../components/chat/ResponseFeedbackBar";
 import { PYQInlineCard } from "../components/chat/PYQInlineCard";
 import { AppLayout } from "../components/layout/AppLayout";
 import type { ChatMessage, ChatSession } from "../types/api";
@@ -389,6 +390,12 @@ export const ChatPage: React.FC = () => {
                             </div>
 
                             <CitationCard sources={msg.source_references} />
+                            {msg.role === "assistant" && (
+                              <ResponseFeedbackBar
+                                messageId={msg.id}
+                                initialFeedback={msg.feedback}
+                              />
+                            )}
 
                             <PYQInlineCard
                               pyqs={msg.related_pyqs}

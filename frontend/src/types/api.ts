@@ -71,6 +71,43 @@ export interface ExternalPYQTopic {
   note: string;
 }
 
+export interface MessageFeedback {
+  message_id: string;
+  rating: "up" | "down";
+  comment?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ObservabilitySummary {
+  total_queries: number;
+  total_responses: number;
+  thumbs_up_count: number;
+  thumbs_down_count: number;
+  satisfaction_rate: number;
+  mistake_reports_count: number;
+}
+
+export interface ObservabilityLogItem {
+  message_id: string;
+  session_id: string;
+  client_id: string;
+  user_query?: string | null;
+  assistant_response: string;
+  is_grounded: boolean;
+  source_count: number;
+  retrieval_scores: Array<Record<string, unknown>>;
+  rating?: "up" | "down" | null;
+  comment?: string | null;
+  feedback_updated_at?: string | null;
+  created_at: string;
+}
+
+export interface ObservabilityLogsResponse {
+  total: number;
+  items: ObservabilityLogItem[];
+}
+
 export interface ChatMessage {
   id: string;
   session_id: string;
@@ -81,6 +118,7 @@ export interface ChatMessage {
   external_pyq_topics?: ExternalPYQTopic[];
   pyq_notice?: string | null;
   is_grounded: boolean;
+  feedback?: MessageFeedback | null;
   created_at: string;
 }
 

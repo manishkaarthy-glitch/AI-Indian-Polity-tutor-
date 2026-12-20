@@ -344,8 +344,41 @@ def retrieve_textbook_chunks(
                     )
                 )
 
-    candidates.sort(key=lambda item: item.score, reverse=True)
+    candidates = _rerank_candidates(query_text, candidates)
     return candidates[:k]
+
+
+_CROSS_ENCODER_MODEL = None
+_CROSS_ENCODER_UNAVAILABLE = False
+
+
+def _rerank_candidates(query_text: str, candidates: list[RetrievedChunk]) -> list[RetrievedChunk]:
+    """Re-rank top hybrid candidates using a Cross-Encoder when available."""
+    global _CROSS_ENCODER_MODEL, _CROSS_ENCODER_UNAVAILABLE
+    if len(candidates) <= 1 or _CROSS_ENCODER_UNAVAILABLE:
+        return candidates
+
+    try:
+        if _CROSS_ENCODER_MODEL is None:
+            from sentence_transformers import CrossEncoder
+            _CROSS_ENCODER_MODEL = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+    except Exception:
+        _CROSS_ENCODER_UNAVAILABLE = True
+        return candidates
+
+    top_pool = candidates[:25]
+    rest = candidates[25:]
+    pairs = [(query_text, c.content[:1200]) for c in top_pool]
+    try:
+        raw_scores = _CROSS_ENCODER_MODEL.predict(pairs)
+        for chunk, raw_score in zip(top_pool, raw_scores):
+            # Sigmoid-like normalization to [0, 1] and blend with hybrid score
+            norm_rerank = 1.0 / (1.0 + pow(2.718281828, -float(raw_score)))
+            chunk.score = round(0.65 * norm_rerank + 0.35 * chunk.score, 4)
+        top_pool.sort(key=lambda item: item.score, reverse=True)
+        return top_pool + rest
+    except Exception:
+        return candidates
 
 
 def retrieve_related_pyqs(
