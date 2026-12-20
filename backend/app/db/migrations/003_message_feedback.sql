@@ -10,3 +10,5 @@ CREATE TABLE IF NOT EXISTS message_feedback (
 
 CREATE INDEX IF NOT EXISTS idx_message_feedback_message_id ON message_feedback(message_id);
 CREATE INDEX IF NOT EXISTS idx_message_feedback_rating ON message_feedback(rating);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.message_feedback TO polity_app;
